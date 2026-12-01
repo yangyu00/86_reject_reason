@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
+from reject_reason.dotenv import apply_env_file, parse_env_file
 from reject_reason.models import AnalysisResult
 from reject_reason.prompts import (
     LABELS,
@@ -208,6 +211,55 @@ class PipelineTest(unittest.TestCase):
             ndjson = settings.ndjson_path(DATE_STR, stamp)
             self.assertTrue(ndjson.exists())
             self.assertEqual(len(ndjson.read_text(encoding="utf-8").splitlines()), 2)
+
+
+class DotenvTest(unittest.TestCase):
+    def test_parse_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                "# 注释行\n\n"
+                "RR_A=plain\n"
+                'export RR_B="quoted value"\n'
+                "RR_C='single'\n"
+                "RR_D=http://host:23471/v1/chat/completions\n"
+                "RR_E=RejRea@666\n"
+                "RR_F=a=b=c\n"
+                "RR_G=pass#word\n"
+                "这行没有等号\n",
+                encoding="utf-8",
+            )
+            parsed = parse_env_file(path)
+            self.assertEqual(len(parsed), 7)
+            self.assertEqual(parsed["RR_A"], "plain")
+            self.assertEqual(parsed["RR_B"], "quoted value")
+            self.assertEqual(parsed["RR_C"], "single")
+            self.assertEqual(parsed["RR_D"], "http://host:23471/v1/chat/completions")
+            self.assertEqual(parsed["RR_E"], "RejRea@666")
+            self.assertEqual(parsed["RR_F"], "a=b=c")
+            self.assertEqual(parsed["RR_G"], "pass#word")
+
+    def test_process_env_takes_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text("RR_A=from-file\nRR_B=from-file\n", encoding="utf-8")
+            with patch.dict(os.environ, {"RR_A": "from-process"}, clear=True):
+                applied = apply_env_file(path)
+                self.assertEqual(os.environ["RR_A"], "from-process")
+                self.assertEqual(os.environ["RR_B"], "from-file")
+                self.assertEqual(applied, ["RR_B"])
+
+    def test_shipped_env_passes_validation(self):
+        with patch.dict(os.environ, {}, clear=True):
+            keys = apply_env_file()
+            self.assertIn("RR_MODEL_KEY", keys)
+            settings = Settings.from_env()
+            settings.validate()  # 缺项会抛 ConfigurationError
+            self.assertEqual(settings.update_hour, 19)
+            self.assertEqual(settings.sftp.port, 22)
+            self.assertEqual(settings.mysql.port, 16308)
+            self.assertEqual(settings.model.name, "BIGDATA-YX-JT-75B")
+            self.assertEqual(settings.max_concurrency, 8)
 
 
 if __name__ == "__main__":

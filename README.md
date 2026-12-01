@@ -30,10 +30,12 @@ SFTP 当日对话文件 → 逐条拒绝原因识别 → 标签重定位 → 号
 ```
 .
 ├── pyproject.toml / requirements.txt    # 依赖与包元数据
-├── .env.example                         # 配置模板（不含任何真实凭据）
+├── .env                                 # 运行配置（原 config.py 的真实值，启动自动加载）
+├── .env.example                         # 全部可覆盖项的占位模板
 ├── README.md
 ├── reject_reason/
 │   ├── __main__.py                      # CLI 入口
+│   ├── dotenv.py                        # 标准库 .env 加载（不引入新依赖）
 │   ├── settings.py                      # 配置对象 + 路径工厂
 │   ├── models.py                        # 跨层数据契约（不可变值对象）
 │   ├── logging_conf.py                  # 统一日志
@@ -56,23 +58,24 @@ SFTP 当日对话文件 → 逐条拒绝原因识别 → 标签重定位 → 号
 └── tests/test_refactor.py               # 离线单元测试
 ```
 
-原 `.idea/`（IDE 配置）与 `prompts/AB_rejection_reason_bak/`（未注册的历史提示词）已从代码树移除，并由 `.gitignore` 排除。
+原 `.idea/`（IDE 配置）与 `prompts/AB_rejection_reason_bak/`（未注册的历史提示词）已从代码树移除。`.env` 按需求随项目提供并参与版本管理，因此 `.gitignore` 不再忽略它。
 
 ## 3. 快速开始
 
 ```bash
 pip install -r requirements.txt          # 或 pip install -e .
-cp .env.example .env                     # 填写连接信息后导出为环境变量
-python -m reject_reason                  # 常驻服务，每日 19:00 触发
+python -m reject_reason                  # 常驻服务，每日 19:00 触发，自动读项目根 .env
 python -m reject_reason --once 20261201000000   # 立即跑一次（输入需已在 avl_origin/）
 python -m reject_reason --log-level DEBUG
+python -m reject_reason --env-file /path/to/other.env   # 指定其他配置文件
+python -m reject_reason --no-env-file                   # 只用进程环境变量
 ```
 
-`python -m reject_reason` 会校验必需环境变量，缺项时直接报错退出（退出码 2），不会带着空配置静默运行。
+`.env` 已按原 `config.py` 的值填好，解压即可运行，无需先复制模板。加载规则：**进程里已存在的同名环境变量优先**，临时覆盖不用改文件，例如 `RR_UPDATE_HOUR=21 python -m reject_reason`。加载由 `dotenv.py` 用标准库完成，不新增依赖；日志只打印加载了几个键，不打印任何值。缺项时仍会报错退出（退出码 2），不会带着空配置静默运行。
 
 ## 4. 配置
 
-所有可变项通过 `RR_*` 环境变量注入，`Settings.from_env()` 统一构造；路径、前缀、分块大小、限流时长全部是 `Settings` 的字段，测试可直接构造自定义实例。
+所有可变项通过 `RR_*` 环境变量注入，启动时由 `apply_env_file()` 从项目根 `.env` 补齐，`Settings.from_env()` 统一构造；路径、前缀、分块大小、限流时长全部是 `Settings` 的字段，测试可直接构造自定义实例。
 
 | 分组 | 变量 | 默认值 |
 | --- | --- | --- |
@@ -83,7 +86,9 @@ python -m reject_reason --log-level DEBUG
 | MySQL | `RR_MYSQL_HOST/PORT/USER/PASSWORD/DB` | 库默认 `reject_reason` |
 | 大模型 | `RR_MODEL_NAME/BASE_URL/KEY/TIMEOUT_SECONDS/VERIFY_SSL` | 超时 120s，默认不校验 SSL |
 
-> **迁移提醒**：原 `config.py` 中硬编码的地址、账号与密钥已全部删除，请改由环境变量提供。`RR_MODEL_VERIFY_SSL=true` 可启用证书校验（内网自签场景默认关闭）。
+> **配置来源**：`.env` 的值逐项迁移自原仓库 `config.py`（SFTP / MySQL / 模型地址与密钥、19:00 触发、12/100/10 分块、8 并发、30 秒限流），行为与原实现一致；源码里不再保留任何硬编码凭据。`.env.example` 是同名占位模板，换环境时复制覆盖即可。`RR_MODEL_VERIFY_SSL=true` 可启用证书校验（内网自签场景默认关闭）。
+>
+> **注意**：`.env` 内含内网地址与明文凭据，且未加入 `.gitignore`。若仓库日后要公开或共享给外部，请先删掉该文件、把 `.env` 加回忽略规则，并轮换其中密钥。
 
 ## 5. 数据契约（保持不变）
 
