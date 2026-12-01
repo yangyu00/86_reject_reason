@@ -1,6 +1,10 @@
+"""阶段一：把模型自由标签重定位到标准标签序号。"""
+
 from string import Template
 
-sys_prompt = '''
+from .base import Prompt
+
+SYSTEM_PROMPT = '''
 ## 目标
 请从[标签列表]中挑选出语义上最接近[输入标签]的一个，将其序号输出
 
@@ -15,8 +19,7 @@ sys_prompt = '''
 }
 '''
 
-
-user_prompt_template = Template("""
+USER_TEMPLATE = Template("""
 ## 标签列表
 $output_labels
 
@@ -27,3 +30,9 @@ $input_label
 答案：
 
 """)
+
+LABEL_RETARGET_PROMPT = Prompt(
+    name="label_retarget",
+    system=SYSTEM_PROMPT,
+    user_template=USER_TEMPLATE,
+)

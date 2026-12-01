@@ -1,7 +1,10 @@
+"""阶段一：单条对话的拒绝原因识别（提示词与 28 类标准标签）。"""
+
 from string import Template
 
+from .base import Prompt
 
-LABELS = [
+LABELS = (
     "短秒挂机",
     "表示流量够用",
     "表示价格太贵不划算/不合适",
@@ -29,13 +32,12 @@ LABELS = [
     "表示只考虑多一些通话时长",
     "表示不需要副卡",
     "表示不需要定向流量/偏好通用流量/副卡流量",
-    "表示新换机"
-    ]
+    "表示新换机",
+)
 
-labels_list_str = '\n'.join([f"{label_name}" for i, label_name in enumerate(LABELS)])
+LABELS_TEXT = "\n".join(LABELS)
 
-
-sys_prompt = """
+SYSTEM_PROMPT = """
 # 角色
 你是一名中国移动的资深客服，你会根据【客服推销对话文本】和【客户应答对话文本】，判断客户拒绝客服所推销产品的原因，简要输出你的分析过程，
 
@@ -52,9 +54,9 @@ sys_prompt = """
 "analytical_process": <str, 分析过程>
 }
 ---------------
-""" % labels_list_str
+""" % LABELS_TEXT
 
-user_prompt_template = Template("""
+USER_TEMPLATE = Template("""
 ## 客服推销对话文本
 $seat_text
 
@@ -66,5 +68,8 @@ $user_text
 
 """)
 
-if __name__ == '__main__':
-    ...
+REJECTION_REASON_PROMPT = Prompt(
+    name="AB_rejection_reason",
+    system=SYSTEM_PROMPT,
+    user_template=USER_TEMPLATE,
+)

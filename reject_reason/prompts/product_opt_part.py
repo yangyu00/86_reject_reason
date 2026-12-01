@@ -1,6 +1,10 @@
+"""阶段二：每 100 条拒绝理由的分环节优化建议。"""
+
 from string import Template
 
-sys_prompt = '''
+from .base import Prompt
+
+SYSTEM_PROMPT = '''
 ## 角色
 你是一名中国移动的资深客服，你所推销的产品总被客户拒绝，
 已知100条【客户拒绝理由】，
@@ -19,7 +23,7 @@ sys_prompt = '''
  ① 分解优化: 基于用户反馈，计算产品适合的客群、触点、话术等，重新估算产能目标分解
 '''
 
-user_prompt_template = Template("""
+USER_TEMPLATE = Template("""
 ## 客户拒绝理由
 $input_str
 
@@ -27,3 +31,9 @@ $input_str
 答案：
 
 """)
+
+PRODUCT_OPT_PART_PROMPT = Prompt(
+    name="AB_product_opt_part",
+    system=SYSTEM_PROMPT,
+    user_template=USER_TEMPLATE,
+)

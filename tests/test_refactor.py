@@ -1,0 +1,214 @@
+"""覆盖：文本工具、提示词、配置路径工厂、调度计算、阶段一/阶段二编排。"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+from reject_reason.models import AnalysisResult
+from reject_reason.prompts import (
+    LABELS,
+    LABEL_RETARGET_PROMPT,
+    PRODUCT_OPT_PART_PROMPT,
+    PRODUCT_OPT_SUM_PROMPT,
+    REJECTION_REASON_PROMPT,
+)
+from reject_reason.scheduler import next_run_delay
+from reject_reason.services.analyzer import DialogueAnalyzer
+from reject_reason.services.pipeline import Pipeline
+from reject_reason.services.summarizer import BusinessSummarizer
+from reject_reason.settings import Settings
+from reject_reason.utils.text import chunked, mask_phone_numbers, parse_model_json, strip_think
+
+DATE_STR = "20261201000000"
+
+
+class FakeClient:
+    """按提示词名返回固定响应，避免真实网络调用。"""
+
+    RESPONSES = {
+        "AB_rejection_reason": '{"reject_reason": "表示流量够用", "analytical_process": "分析A"}',
+        "label_retarget": '{"label_idx": "2"}',
+        "AB_product_opt_part": "建议A",
+        "AB_product_opt_sum": "建议A",
+    }
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    async def batch(self, prompt, user_contents):
+        self.calls.append((prompt.name, len(user_contents)))
+        return [self.RESPONSES.get(prompt.name, "") for _ in user_contents]
+
+
+class FakeRepository:
+    def __init__(self) -> None:
+        self.saved: list = []
+
+    def save(self, record) -> None:
+        self.saved.append(record)
+
+
+def make_settings(root: Path) -> Settings:
+    return Settings(
+        rate_limit_seconds=0.0,
+        dialogue_chunk_size=2,
+        summary_chunk_size=2,
+        induction_batch_size=2,
+        max_concurrency=2,
+        local_input_dir=root / "avl_origin",
+        local_output_dir=root / "output",
+    )
+
+
+class TextUtilsTest(unittest.TestCase):
+    def test_strip_think(self):
+        self.assertEqual(strip_think("<think>内部推理</think>答案"), "答案")
+
+    def test_parse_json_block(self):
+        raw = '<think>嗯</think>```json\n{"reject_reason": "短秒挂机"}\n```'
+        self.assertEqual(parse_model_json(raw)["reject_reason"], "短秒挂机")
+
+    def test_parse_chinese_punctuation(self):
+        self.assertEqual(parse_model_json('{“label_idx”： “2”}')["label_idx"], "2")
+
+    def test_parse_failure_returns_empty_dict(self):
+        self.assertEqual(parse_model_json("模型没返回 JSON"), {})
+        self.assertEqual(parse_model_json(None), {})
+
+    def test_mask_phone_numbers_handles_none(self):
+        self.assertEqual(mask_phone_numbers(None), "")
+        self.assertEqual(mask_phone_numbers("普通文本"), "普通文本")
+
+    def test_chunked(self):
+        self.assertEqual([list(g) for g in chunked([1, 2, 3, 4, 5], 2)], [[1, 2], [3, 4], [5]])
+
+
+class PromptTest(unittest.TestCase):
+    def test_labels_contract(self):
+        self.assertEqual(len(LABELS), 28)
+        self.assertEqual(LABELS[0], "短秒挂机")
+
+    def test_all_prompts_render(self):
+        self.assertIn("对话A", REJECTION_REASON_PROMPT.render(seat_text="对话A", user_text="对话B"))
+        self.assertIn("标准", LABEL_RETARGET_PROMPT.render(output_labels="标准", input_label="自由"))
+        self.assertIn("理由", PRODUCT_OPT_PART_PROMPT.render(input_str="理由"))
+        self.assertIn("建议", PRODUCT_OPT_SUM_PROMPT.render(sum_str="建议"))
+
+
+class SettingsTest(unittest.TestCase):
+    def test_path_contract(self):
+        s = Settings()
+        self.assertEqual(s.input_filename(DATE_STR), "F0917420261201000000.csv")
+        self.assertEqual(s.csv_filename(DATE_STR), "WA023320261201000000.csv")
+        self.assertEqual(s.txt_filename(DATE_STR, "193000"), "WA023520261201193000.txt")
+        self.assertEqual(s.date_prefix(DATE_STR), "20261201")
+
+    def test_from_env(self):
+        s = Settings.from_env({"RR_UPDATE_HOUR": "21", "RR_MODEL_KEY": "dummy"})
+        self.assertEqual(s.update_hour, 21)
+        self.assertEqual(s.model.api_key, "dummy")
+
+
+class SchedulerTest(unittest.TestCase):
+    def test_next_run_delay(self):
+        self.assertEqual(next_run_delay(datetime(2026, 12, 1, 18, 0), 19), 3600.0)
+        self.assertEqual(next_run_delay(datetime(2026, 12, 1, 19, 30), 19), 0.0)
+
+
+class AnalyzerTest(unittest.TestCase):
+    def test_writes_headerless_details_and_retargets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
+                f.write("13800000001\t用户说不需要\t客服推销套餐\t修复\n")
+                f.write("13800000002\t用户说太贵\t客服推销宽带\t修复\n")
+                f.write("13800000003\t用户说再想想\t客服推销FTTR\tFTTR\n")
+
+            outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
+
+            self.assertEqual(outcome.business_types, frozenset({"修复", "FTTR"}))
+            df = pd.read_csv(outcome.csv_path, sep="\t", header=None, dtype=str)
+            self.assertEqual(df.shape, (3, 5))
+            self.assertEqual(df.iloc[0, 0], "用户说不需要")  # 第一行为数据，无表头
+            self.assertTrue((df.iloc[:, 3] == "表示流量够用").all())  # label_idx=2 映射
+            self.assertEqual(df.iloc[0, 4], "修复")
+
+
+class SummarizerTest(unittest.TestCase):
+    def test_empty_business_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            csv_path = settings.csv_path(DATE_STR)
+            pd.DataFrame(columns=list(AnalysisResult.COLUMNS)).to_csv(
+                csv_path, index=False, sep="\t", header=False
+            )
+            repo = FakeRepository()
+
+            paths = asyncio.run(
+                BusinessSummarizer(FakeClient(), settings, repo).run(
+                    DATE_STR, csv_path, frozenset({"修复"})
+                )
+            )
+
+            self.assertEqual(len(paths), 1)
+            content = paths[0].read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("20261201\t修复\t"))
+            self.assertIn("（当日无数据）", content)
+            self.assertEqual(len(repo.saved), 1)
+            self.assertEqual(repo.saved[0].number, 0)
+            self.assertFalse(settings.ndjson_path(DATE_STR, paths[0].stem[-6:]).exists())
+
+
+class FakeSftp:
+    def __init__(self) -> None:
+        self.uploaded: list[str] = []
+
+    def fetch(self, date_str: str) -> bool:
+        return True
+
+    def upload_daily_outputs(self, date_str: str) -> None:
+        self.uploaded.append(date_str)
+
+
+class PipelineTest(unittest.TestCase):
+    def test_full_pipeline_offline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
+                for index in range(3):
+                    f.write(f"1380000000{index}\t用户说不需要\t客服推销套餐\t修复\n")
+
+            client, sftp, repo = FakeClient(), FakeSftp(), FakeRepository()
+            result = asyncio.run(
+                Pipeline(settings, client, sftp, repo).run(DATE_STR)
+            )
+
+            self.assertEqual(result.csv_path, settings.csv_path(DATE_STR))
+            self.assertEqual(len(result.txt_paths), 1)
+            content = result.txt_paths[0].read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("20261201\t修复\t"))
+            self.assertIn("表示流量够用", content)   # 占比段落
+            self.assertIn("建议A", content)           # 归纳后的建议
+            self.assertIn("AB_product_opt_part", [name for name, _ in client.calls])
+            self.assertIn("AB_product_opt_sum", [name for name, _ in client.calls])
+            self.assertEqual(len(repo.saved), 1)
+            self.assertEqual(repo.saved[0].number, 3)
+            self.assertEqual(sftp.uploaded, [DATE_STR])
+
+            stamp = result.txt_paths[0].stem[-6:]
+            ndjson = settings.ndjson_path(DATE_STR, stamp)
+            self.assertTrue(ndjson.exists())
+            self.assertEqual(len(ndjson.read_text(encoding="utf-8").splitlines()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

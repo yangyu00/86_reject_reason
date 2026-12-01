@@ -1,0 +1,9 @@
+.idea/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.env
+avl_origin/
+output/
+*.log

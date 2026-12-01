@@ -1,0 +1,4 @@
+aiohttp>=3.8
+pandas>=1.5
+paramiko>=2.12
+PyMySQL>=1.0
