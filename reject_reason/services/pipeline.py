@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from ..models import PipelineResult
 from ..settings import Settings
-from .analyzer import DialogueAnalyzer
+from .analyzer import DialogueAnalyzer, IncompleteProcessing
 from .summarizer import BusinessSummarizer
 
 if TYPE_CHECKING:
@@ -41,14 +41,31 @@ class Pipeline:
         logger.info("开始处理 %s", date_str)
 
         outcome = await DialogueAnalyzer(self.client, self.settings).run(date_str)
+        # 双保险：失败队列未清空时绝不进入汇总与回传
+        if outcome.incomplete or outcome.failed_count:
+            raise IncompleteProcessing(
+                f"{date_str} 明细不完整（失败 {outcome.failed_count} 条），禁止回传"
+            )
+
         txt_paths = await BusinessSummarizer(
             self.client, self.settings, self.repository
         ).run(date_str, outcome.csv_path, outcome.business_types)
 
         await asyncio.to_thread(self.sftp.upload_daily_outputs, date_str)
-        logger.info("%s 处理完成，明细 %s，汇总 %d 份", date_str, outcome.csv_path, len(txt_paths))
+        detail_rows = 0
+        if outcome.csv_path.exists():
+            with outcome.csv_path.open("r", encoding="utf-8") as file:
+                detail_rows = sum(1 for _ in file)
+        metrics = {
+            "detail_rows": detail_rows,
+            "summary_files": len(txt_paths),
+            "analyzer_retry_rounds": outcome.retried_count,
+            "analyzer_duration_seconds": round(outcome.duration_seconds, 2),
+        }
+        logger.info("%s 处理完成，指标: %s", date_str, metrics)
         return PipelineResult(
             date_str=date_str,
             csv_path=outcome.csv_path,
             txt_paths=tuple(txt_paths),
+            metrics=metrics,
         )

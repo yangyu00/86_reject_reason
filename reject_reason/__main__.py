@@ -1,4 +1,4 @@
-"""入口：python -m reject_reason [--once YYYYMMDD000000] [--log-level INFO]
+"""入口：python -m reject_reason [--once YYYYMMDD000000] [--cleanup-only] [--log-level INFO]
 
 启动时自动读取项目根目录的 .env；已存在的进程环境变量优先，不被覆盖。
 """
@@ -13,6 +13,7 @@ import sys
 from .dotenv import apply_env_file
 from .infra.model_client import ModelClient
 from .infra.mysql_repository import ResultRepository
+from .infra.retention import RetentionPolicy
 from .infra.sftp_client import SftpGateway
 from .logging_conf import configure_logging
 from .scheduler import DailyScheduler
@@ -29,6 +30,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="YYYYMMDD000000",
         help="立即跑一次分析（输入文件需已备在本地），不进入每日调度",
     )
+    parser.add_argument(
+        "--cleanup-only",
+        action="store_true",
+        help="只执行一次保留期清理（本地 + 远端），不跑分析与回传",
+    )
     parser.add_argument("--log-level", default="INFO", help="日志级别，默认 INFO")
     parser.add_argument(
         "--env-file",
@@ -44,23 +50,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def build_pipeline(settings: Settings, client: ModelClient) -> Pipeline:
+def build_pipeline(settings: Settings, client: ModelClient, sftp: SftpGateway | None = None) -> Pipeline:
     return Pipeline(
         settings=settings,
         client=client,
-        sftp=SftpGateway(settings),
+        sftp=sftp or SftpGateway(settings),
         repository=ResultRepository(settings.mysql),
     )
 
 
-async def run(settings: Settings, once: str | None) -> None:
+async def run(settings: Settings, once: str | None, cleanup_only: bool = False) -> None:
     settings.ensure_directories()
+    sftp = SftpGateway(settings)
+    cleanup = RetentionPolicy(settings, sftp)
+
+    if cleanup_only:
+        await asyncio.to_thread(cleanup.cleanup)
+        return
+
     async with ModelClient(settings.model) as client:
-        pipeline = build_pipeline(settings, client)
+        pipeline = build_pipeline(settings, client, sftp)
         if once:
-            result = await pipeline.run(once)
-            logger.info("单次任务完成: %s", result)
+            try:
+                result = await pipeline.run(once)
+                logger.info("单次任务完成: %s", result)
+            finally:
+                await asyncio.to_thread(cleanup.cleanup)
         else:
+            # 常驻启动先清一次，之后由 DailyScheduler 每轮结束再清
+            await asyncio.to_thread(cleanup.cleanup)
             await DailyScheduler(settings, pipeline).run()
 
 
@@ -78,11 +96,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = Settings.from_env()
-        settings.validate()
+        settings.validate(strict=not args.cleanup_only)
     except ConfigurationError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
-    asyncio.run(run(settings, args.once))
+    asyncio.run(run(settings, args.once if not args.cleanup_only else None, args.cleanup_only))
     return 0
 
 

@@ -57,11 +57,22 @@ class ModelSettings:
     # TPM 自适应限流：按用量预约，不再按块固定等待
     tpm_limit: int = 100_000                    # 服务端额度：10 万 tokens/分钟
     tpm_window_seconds: float = 60.0           # 滑动窗口长度
-    tpm_safety_ratio: float = 0.9              # 有效额度 = tpm_limit × ratio，留估算误差缓冲
+    tpm_safety_ratio: float = 0.9              # 有效额度 = tpm_limit × ratio
     tokens_per_char: float = 1.0               # 输入粗估：字符 → token
     reserve_output_tokens: int = 1024          # 单次输出预留
     max_429_retries: int = 3                   # 429 最大重试次数
     retry_429_base_seconds: float = 2.0        # 429 指数退避基数
+
+    # 上下文动态分块
+    context_window: int = 32768                # 模型上下文窗口
+    max_output_tokens: int = 2048              # 单次生成上限
+    budget_safety_ratio: float = 0.9           # 预算安全系数
+
+    # 通用重试（网络抖动 / 5xx / 空返回 / JSON 不合规）
+    max_retries: int = 3
+    retry_base_seconds: float = 1.0
+    retry_max_seconds: float = 30.0
+    retry_jitter_seconds: float = 0.3
 
 
 @dataclass(frozen=True)
@@ -69,11 +80,24 @@ class Settings:
     # 调度与分块（TPM 限流参数集中在 ModelSettings）
     update_hour: int = 19
     retry_interval_seconds: float = 600.0
-    dialogue_chunk_size: int = 12
-    summary_chunk_size: int = 100
-    induction_batch_size: int = 10
+    # 0 = 不按条数硬限，完全交给 token 预算；>0 作为兼容旧配置的硬上限
+    dialogue_chunk_size: int = 0
+    summary_chunk_size: int = 0
+    induction_batch_size: int = 0
+    max_items_per_chunk: int = 0
+    dynamic_chunking: bool = True
     max_concurrency: int = 8
     allowed_business_types: frozenset = DEFAULT_BUSINESS_TYPES
+
+    # 单文件最大处理时间 / 失败补跑
+    max_file_process_seconds: float = 3600.0
+    failure_retry_interval_seconds: float = 20.0
+    failure_retry_max_interval_seconds: float = 120.0
+
+    # 保留期清理
+    retention_days: int = 30
+    retention_dry_run: bool = False
+    remote_retention_enabled: bool = True
 
     # 文件命名契约（下游按位置解析，勿随意修改）
     input_prefix: str = "F09174"
@@ -97,6 +121,11 @@ class Settings:
     def date_prefix(date_str: str) -> str:
         """14 位时间戳 → 8 位日期，如 20261201000000 → 20261201。"""
         return date_str[:8]
+
+    @property
+    def state_dir(self) -> Path:
+        """续跑状态目录跟随 output，便于测试用临时目录整体隔离。"""
+        return self.local_output_dir / ".state"
 
     def input_filename(self, date_str: str) -> str:
         return f"{self.input_prefix}{date_str}.{self.input_suffix}"
@@ -125,9 +154,21 @@ class Settings:
     def ndjson_path(self, date_str: str, stamp: str) -> Path:
         return self.local_output_dir / f"MIDDLE_{self.date_prefix(date_str)}{stamp}.ndjson"
 
+    def failure_path(self, date_str: str) -> Path:
+        return self.state_dir / f"FAILED_{self.date_prefix(date_str)}.jsonl"
+
+    def progress_path(self, date_str: str) -> Path:
+        return self.state_dir / f"WA0233_{self.date_prefix(date_str)}.ndjson"
+
     def ensure_directories(self) -> None:
         self.local_input_dir.mkdir(parents=True, exist_ok=True)
         self.local_output_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+
+    def max_items(self, legacy_size: int) -> int:
+        """旧分块尺寸与全局上限取较小正数；都为 0 表示不按条数硬限。"""
+        candidates = [value for value in (legacy_size, self.max_items_per_chunk) if value and value > 0]
+        return min(candidates) if candidates else 0
 
     # ---- 构造与校验 ----
     @classmethod
@@ -154,10 +195,18 @@ class Settings:
         return cls(
             update_hour=integer("RR_UPDATE_HOUR", 19),
             retry_interval_seconds=decimal("RR_RETRY_INTERVAL_SECONDS", 600.0),
-            dialogue_chunk_size=integer("RR_DIALOGUE_CHUNK_SIZE", 12),
-            summary_chunk_size=integer("RR_SUMMARY_CHUNK_SIZE", 100),
-            induction_batch_size=integer("RR_INDUCTION_BATCH_SIZE", 10),
+            dialogue_chunk_size=integer("RR_DIALOGUE_CHUNK_SIZE", 0),
+            summary_chunk_size=integer("RR_SUMMARY_CHUNK_SIZE", 0),
+            induction_batch_size=integer("RR_INDUCTION_BATCH_SIZE", 0),
+            max_items_per_chunk=integer("RR_MAX_ITEMS_PER_CHUNK", 0),
+            dynamic_chunking=boolean("RR_DYNAMIC_CHUNKING", True),
             max_concurrency=integer("RR_MAX_CONCURRENCY", 8),
+            max_file_process_seconds=decimal("RR_MAX_FILE_PROCESS_SECONDS", 3600.0),
+            failure_retry_interval_seconds=decimal("RR_FAILURE_RETRY_INTERVAL_SECONDS", 20.0),
+            failure_retry_max_interval_seconds=decimal("RR_FAILURE_RETRY_MAX_INTERVAL_SECONDS", 120.0),
+            retention_days=integer("RR_RETENTION_DAYS", 30),
+            retention_dry_run=boolean("RR_RETENTION_DRY_RUN", False),
+            remote_retention_enabled=boolean("RR_REMOTE_RETENTION_ENABLED", True),
             remote_input_dir=text("RR_REMOTE_INPUT_DIR", "/ftpdata2/data_reverse/wangsi/app_file"),
             remote_output_dir=text("RR_REMOTE_OUTPUT_DIR", "/bassgpfs2/data_reverse/wangsi"),
             sftp=SftpSettings(
@@ -186,24 +235,33 @@ class Settings:
                 reserve_output_tokens=integer("RR_MODEL_RESERVE_OUTPUT_TOKENS", 1024),
                 max_429_retries=integer("RR_MODEL_MAX_429_RETRIES", 3),
                 retry_429_base_seconds=decimal("RR_MODEL_RETRY_429_BASE_SECONDS", 2.0),
+                context_window=integer("RR_MODEL_CONTEXT_WINDOW", 32768),
+                max_output_tokens=integer("RR_MODEL_MAX_OUTPUT_TOKENS", 2048),
+                budget_safety_ratio=decimal("RR_MODEL_BUDGET_SAFETY_RATIO", 0.9),
+                max_retries=integer("RR_MODEL_MAX_RETRIES", 3),
+                retry_base_seconds=decimal("RR_MODEL_RETRY_BASE_SECONDS", 1.0),
+                retry_max_seconds=decimal("RR_MODEL_RETRY_MAX_SECONDS", 30.0),
+                retry_jitter_seconds=decimal("RR_MODEL_RETRY_JITTER_SECONDS", 0.3),
             ),
         )
 
-    def validate(self) -> None:
-        required = {
-            "RR_SFTP_HOST": self.sftp.host,
-            "RR_SFTP_USER": self.sftp.username,
-            "RR_SFTP_PASSWORD": self.sftp.password,
-            "RR_MYSQL_HOST": self.mysql.host,
-            "RR_MYSQL_USER": self.mysql.user,
-            "RR_MYSQL_PASSWORD": self.mysql.password,
-            "RR_MODEL_NAME": self.model.name,
-            "RR_MODEL_BASE_URL": self.model.base_url,
-            "RR_MODEL_KEY": self.model.api_key,
-        }
-        missing = sorted(name for name, value in required.items() if not value)
-        if missing:
-            raise ConfigurationError("缺少必需环境变量：" + ", ".join(missing))
+    def validate(self, strict: bool = True) -> None:
+        """strict=False 用于 --cleanup-only：只校验结构性参数，不要求外部凭据。"""
+        if strict:
+            required = {
+                "RR_SFTP_HOST": self.sftp.host,
+                "RR_SFTP_USER": self.sftp.username,
+                "RR_SFTP_PASSWORD": self.sftp.password,
+                "RR_MYSQL_HOST": self.mysql.host,
+                "RR_MYSQL_USER": self.mysql.user,
+                "RR_MYSQL_PASSWORD": self.mysql.password,
+                "RR_MODEL_NAME": self.model.name,
+                "RR_MODEL_BASE_URL": self.model.base_url,
+                "RR_MODEL_KEY": self.model.api_key,
+            }
+            missing = sorted(name for name, value in required.items() if not value)
+            if missing:
+                raise ConfigurationError("缺少必需环境变量：" + ", ".join(missing))
         if not 0 <= self.update_hour <= 23:
             raise ConfigurationError("RR_UPDATE_HOUR 必须在 0~23 之间")
         if self.model.tpm_limit <= 0:
@@ -214,3 +272,15 @@ class Settings:
             raise ConfigurationError("RR_MODEL_TPM_SAFETY_RATIO 必须在 (0, 1] 之间")
         if self.model.tokens_per_char <= 0:
             raise ConfigurationError("RR_MODEL_TOKENS_PER_CHAR 必须大于 0")
+        if self.model.context_window <= self.model.max_output_tokens + 1024:
+            raise ConfigurationError("RR_MODEL_CONTEXT_WINDOW 必须大于 RR_MODEL_MAX_OUTPUT_TOKENS + 1024")
+        if not 0 < self.model.budget_safety_ratio <= 1:
+            raise ConfigurationError("RR_MODEL_BUDGET_SAFETY_RATIO 必须在 (0, 1] 之间")
+        if self.model.max_retries < 0 or self.model.max_429_retries < 0:
+            raise ConfigurationError("模型重试次数不能为负")
+        if self.max_file_process_seconds <= 0:
+            raise ConfigurationError("RR_MAX_FILE_PROCESS_SECONDS 必须大于 0")
+        if self.failure_retry_interval_seconds <= 0:
+            raise ConfigurationError("RR_FAILURE_RETRY_INTERVAL_SECONDS 必须大于 0")
+        if self.retention_days < 1:
+            raise ConfigurationError("RR_RETENTION_DAYS 必须大于等于 1")

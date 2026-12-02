@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
@@ -76,6 +76,10 @@ class SummaryRecord:
 class AnalyzerOutcome:
     csv_path: Path
     business_types: frozenset
+    failed_count: int = 0
+    retried_count: int = 0
+    duration_seconds: float = 0.0
+    incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,3 +87,4 @@ class PipelineResult:
     date_str: str
     csv_path: Path
     txt_paths: tuple
+    metrics: dict = field(default_factory=dict)

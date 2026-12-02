@@ -226,3 +226,39 @@ python -m unittest discover -s tests -v
 测试覆盖 JSON 容错解析、脱敏、提示词渲染、路径契约、调度时刻计算、TPM 限流器窗口预约/真实用量结算/429 退避、输入固定 6 列契约（F0917）与非 6 列报错、`\N` 归一化、`batched()` 惰性与流式分批跳过空行、基于 `io_samples/` 三份样例的契约核验（F0917 输入六列、WA0233 明细八列：列顺序、字段透传、脱敏、无表头；WA0235 汇总：文件名、`日期\t业务类型\t` 前缀、101 字符分布行、占比降序且合计 100%、80 个 `=` 分隔线、建议正文、末尾无换行，并用 `_write_distribution()` 复算格式一致性），以及用假模型客户端跑通的阶段一流程与「产物首行不是表头」「空输入不生成明细」「同日重跑不追加」「含引号/制表符字段往返」回归校验和「空业务不崩」的阶段二分支，**不连接任何外部服务**。
 
 > 真实链路验收：`python -m reject_reason --once YYYYMMDD000000` 退出码 0、日志出现 `处理完成` 与 `回传完成`、`output/` 下生成 `WA0233*.csv` / `WA0235*.txt` / `MIDDLE_*.ndjson`、MySQL `ABtext` 新增当日记录、SFTP 远端目录出现回传文件。
+
+---
+
+## 9. v0.3 优化（保留期 / 时限 / 失败补跑 / 动态分段）
+
+输入输出契约完全不变，链路仍是「SFTP 当日 F0917 → DialogueAnalyzer → BusinessSummarizer → WA0233 / WA0235 → 回传」。完整设计见 `OPTIMIZATION_NOTES.md`。
+
+| 优化点 | 做法 |
+| --- | --- |
+| 定时清理（默认保留 30 天） | `RetentionPolicy` 在常驻启动、每日任务结束、`--once` 结束、`--cleanup-only` 时清理本地 `avl_origin/`、`output/`、`output/.state/` 及 SFTP 输入/回传目录中**匹配命名契约且文件名日期早于保留期**的文件；无法解析日期、当天/未来、临时文件不删；支持 dry-run 与远端开关 |
+| 单文件最大处理时间 | `RR_MAX_FILE_PROCESS_SECONDS` 覆盖首次处理 + 全部失败补跑，连模型调用也用剩余时间做硬超时；超时抛 `ProcessingDeadlineExceeded`，不汇总、不回传 |
+| 模型失败重试与补跑 | 429 / 5xx / 超时 / 空返回 / JSON 不合规统一指数退避重试；重试耗尽写 `output/.state/FAILED_{YYYYMMDD}.jsonl`，在时限内按退避间隔**不断补跑直到文件清空**；进度文件保存已成功行，跨轮次只重跑失败行；队列非空绝不回传 |
+| 动态分段汇总 | 不再固定 100 条：按 `(上下文窗口 - 输出预留 - system - 模板) × 安全系数` 与 TPM 窗口额度算 token 预算，按每条实际长度贪心装桶；阶段一分批、阶段二分段、分层归纳全部动态化。旧分块尺寸保留为条数硬上限，默认 `0`（不限） |
+| 顺带加固 | SFTP 取数落 `.part`、回传先 `.tmp` 再 `rename`（原子、可覆盖）；`Pipeline` 双保险「不完整不回传」；`PipelineResult.metrics` 带明细行数/汇总份数/补跑轮数/耗时；`--cleanup-only` 与 `strict=False` 配置校验 |
+
+新增配置（全部有默认值，完整列表见 `.env.example`）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` | 保留天数、演练开关、远端清理开关 |
+| `RR_MAX_FILE_PROCESS_SECONDS` | `3600` | 单个文件处理总时限（秒） |
+| `RR_FAILURE_RETRY_INTERVAL_SECONDS` / `RR_FAILURE_RETRY_MAX_INTERVAL_SECONDS` | `20` / `120` | 失败补跑起始/封顶间隔 |
+| `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` | `0` / `0` / `0` | 0 = 纯按 token 预算；正数 = 条数硬上限（退回固定分块） |
+| `RR_DYNAMIC_CHUNKING` / `RR_MAX_ITEMS_PER_CHUNK` | `true` / `0` | 动态分块总开关 / 全局条数上限 |
+| `RR_MODEL_CONTEXT_WINDOW` / `RR_MODEL_MAX_OUTPUT_TOKENS` / `RR_MODEL_BUDGET_SAFETY_RATIO` | `32768` / `2048` / `0.9` | 上下文预算三要素 |
+| `RR_MODEL_MAX_RETRIES` / `RR_MODEL_RETRY_BASE_SECONDS` / `RR_MODEL_RETRY_MAX_SECONDS` / `RR_MODEL_RETRY_JITTER_SECONDS` | `3` / `1` / `30` / `0.3` | 通用重试与退避 |
+
+常用命令：
+
+```bash
+python -m reject_reason --cleanup-only                              # 只跑一次清理
+RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only  # 先演练，不真删
+python -m unittest discover -s tests -v                           # 原有 47 项 + 优化项，全部离线
+```
+
+> 安全提醒（沿用原有提示）：仓库自带 `.env` 含内网地址与明文凭据且未加入 `.gitignore`。若仓库要公开或共享给外部，请先删除该文件、把 `.env` 加回忽略规则，并轮换其中密钥。

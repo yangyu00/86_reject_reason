@@ -1,11 +1,17 @@
-"""阶段二：按业务统计占比 → 分块生成建议 → 分层归纳 → TXT / MySQL。"""
+"""阶段二：按业务统计占比 → 动态分段生成建议 → 动态分层归纳 → TXT / MySQL。
+
+分段不再固定 100 条 / 归纳不再固定 10 条：按「上下文窗口 - 输出预留 -
+system - 模板」算出真实 token 预算，按每条实际渲染长度贪心装桶，
+短文本一次多装、长文本自动少装，尽量用满上下文、减少分段与归纳轮次。
+旧分块尺寸保留为条数硬上限（0 表示不按条数限制）。
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,6 +22,7 @@ from ..models import AnalysisResult, SummaryRecord
 from ..prompts import PRODUCT_OPT_PART_PROMPT, PRODUCT_OPT_SUM_PROMPT
 from ..settings import Settings
 from ..utils.text import chunked
+from .token_budget import pack_by_budget, request_budget
 
 if TYPE_CHECKING:
     from ..infra.model_client import ModelClient
@@ -112,24 +119,37 @@ class BusinessSummarizer:
             file.write("\n\n" + "=" * 80 + "\n\n")
 
     async def _write_suggestions(self, data: pd.DataFrame, ndjson_path: Path) -> None:
-        """每 100 条拼一份提示词，攒满并发上限后批量调用并写入 NDJSON。"""
+        """按 token 预算把 N 条拒绝理由拼成一份提示词，攒满并发上限后批量调用。"""
         settings = self.settings
         # WA0233 输出标准按列名取值，不依赖位置索引
         pairs = list(zip(data["拒绝原因"], data["分析过程"]))
-        pending: list[str] = []
-
-        for group in chunked(pairs, settings.summary_chunk_size):
-            # 限流由 ModelClient 内的 TPMLimiter 按 token 用量预约，不再按块固定等待
-            payload = "\n".join(
-                f"{index + 1}. {reason}: {process}"  # 序号. 拒绝原因: 分析过程
-                for index, (reason, process) in enumerate(group)
+        lines = [
+            f"{index + 1}. {reason}: {process}"  # 序号. 拒绝原因: 分析过程
+            for index, (reason, process) in enumerate(pairs)
+        ]
+        max_items = settings.max_items(settings.summary_chunk_size)
+        if settings.dynamic_chunking:
+            budget = replace(
+                request_budget(settings.model, PRODUCT_OPT_PART_PROMPT),
+                max_items=max_items,
             )
+            # render 只算「这一行」带来的增量 token；模板固定开销已在预算里扣除
+            groups = list(pack_by_budget(lines, render=lambda line: line + "\n", budget=budget))
+        else:
+            groups = [list(group) for group in chunked(lines, settings.summary_chunk_size or 100)]
+
+        logger.info(
+            "分段优化建议：%d 条记录 → %d 段（动态分块=%s，条数上限=%s）",
+            len(lines), len(groups), settings.dynamic_chunking, max_items or "不限",
+        )
+        pending: list[str] = []
+        for group in groups:
+            payload = "\n".join(group)
             pending.append(PRODUCT_OPT_PART_PROMPT.render(input_str=payload))
             if len(pending) < settings.max_concurrency:
                 continue
             await self._flush_suggestions(pending, ndjson_path)
             pending = []
-
         if pending:
             await self._flush_suggestions(pending, ndjson_path)
 
@@ -140,7 +160,7 @@ class BusinessSummarizer:
                 file.write(json.dumps({"ai_result": text}, ensure_ascii=False) + "\n")
 
     async def _induce(self, ndjson_path: Path) -> str:
-        """分层归纳：每轮把至多 10 条建议合并，直到收敛为 1 条。"""
+        """分层归纳：按 token 预算合并建议，直到收敛为 1 条。"""
         settings = self.settings
         items: list[str] = []
         if ndjson_path.exists():
@@ -153,12 +173,25 @@ class BusinessSummarizer:
                     continue
                 items.append(str(payload.get("ai_result") or ""))
 
+        budget = replace(
+            request_budget(settings.model, PRODUCT_OPT_SUM_PROMPT),
+            max_items=settings.max_items(settings.induction_batch_size),
+        )
         while len(items) > 1:
-            # 归纳轮次同样不再固定等待，按窗口余量由限流器决定
-            batches = [
-                "\n-----------\n".join(group)
-                for group in chunked(items, settings.induction_batch_size)
-            ]
+            if settings.dynamic_chunking:
+                groups = list(
+                    pack_by_budget(
+                        items,
+                        render=lambda text: text + "\n-----------\n",
+                        budget=budget,
+                    )
+                )
+            else:
+                groups = [
+                    list(group)
+                    for group in chunked(items, settings.induction_batch_size or 10)
+                ]
+            batches = ["\n-----------\n".join(group) for group in groups]
             merged: list[str] = []
             for group in chunked(batches, settings.max_concurrency):
                 user_contents = [PRODUCT_OPT_SUM_PROMPT.render(sum_str=item) for item in group]

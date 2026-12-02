@@ -1,12 +1,23 @@
-"""阶段一：逐条识别拒绝原因 → 标签重定位 → 脱敏 → 明细 CSV。"""
+"""阶段一：动态预算分批 → 两阶段识别 → 失败重试/失败文件补跑 → 按序落盘 WA0233。
+
+优化要点：
+1. 单个输入文件有硬处理时限（含所有补跑），超时保留状态待下轮续跑；
+2. 模型失败统一重试，重试耗尽写入失败文件，在时限内不断补跑直到清空；
+3. 跨轮次续跑：进度文件保存已成功行，只重跑失败行，不重复调模型；
+4. 分批不再按固定条数，按 token 预算贪心装桶；
+5. 成功/失败结果按 row_no 排序物化明细，保持与输入逐行对应、无表头。
+"""
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import logging
-from dataclasses import dataclass
+import os
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Sequence
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Sequence
 
 from ..models import (
     AnalysisResult,
@@ -18,6 +29,9 @@ from ..models import (
 from ..prompts import LABELS, LABEL_RETARGET_PROMPT, REJECTION_REASON_PROMPT
 from ..settings import Settings
 from ..utils.text import batched, mask_phone_numbers, parse_model_json
+from .failure_queue import STAGE_REASON, STAGE_RETARGET, FailureItem, FailureQueue
+from .progress import ProgressStore
+from .token_budget import batch_budget, pack_by_budget, request_budget
 
 if TYPE_CHECKING:
     from ..infra.model_client import ModelClient
@@ -30,12 +44,29 @@ DEFAULT_REASON = "短秒挂机"
 INPUT_COLUMN_COUNT = len(INPUT_COLUMNS)
 
 
-def normalize_input_row(row: Sequence[str]) -> DialogueRecord:
-    """单行无表头 TSV → 规范记录；列数校验与空值归一化的唯一入口。
+class ProcessingDeadlineExceeded(RuntimeError):
+    """单个文件超过最大处理时间。"""
 
-    上游只认 io_samples/F0917420261201000000.csv 的 6 列形态；列数不符直接报错，
-    避免把新增列错当成业务类型。
-    """
+
+class IncompleteProcessing(RuntimeError):
+    """当日明细不完整，禁止回传。"""
+
+
+@dataclass
+class Deadline:
+    timeout: float
+    started: float = field(default_factory=time.monotonic)
+
+    def remaining(self) -> float:
+        return max(0.0, self.timeout - (time.monotonic() - self.started))
+
+    def ensure(self) -> None:
+        if self.remaining() <= 0:
+            raise ProcessingDeadlineExceeded(f"超过单文件最大处理时间 {self.timeout:.1f}s")
+
+
+def normalize_input_row(row: Sequence[str]) -> DialogueRecord:
+    """单行无表头 TSV → 规范记录；列数校验与空值归一化的唯一入口。"""
     if len(row) != INPUT_COLUMN_COUNT:
         raise ValueError(
             f"输入文件列数异常：期望 {INPUT_COLUMN_COUNT} 列，实际 {len(row)} 列；"
@@ -54,16 +85,54 @@ def normalize_input_row(row: Sequence[str]) -> DialogueRecord:
     )
 
 
-def iter_input_batches(path: Path, chunk_size: int) -> Iterator[list[DialogueRecord]]:
-    """流式读取无表头 TSV，按 chunk_size 产出记录批次。
+def iter_input_records(path: Path) -> Iterator[DialogueRecord]:
+    """逐行流式读取无表头 TSV，内存只保留当前行。"""
+    with path.open("r", encoding="utf-8", newline="") as file:
+        for row in csv.reader(file, delimiter="\t"):
+            if row:
+                yield normalize_input_row(row)
 
-    上游标准见 io_samples/F0917：固定 6 列、制表符分隔、无表头。
-    逐行解析、不推断 dtype、不解释表头，内存只保留当前批次；空行自动跳过。
-    """
+
+def iter_input_batches(path: Path, chunk_size: int) -> Iterator[list[DialogueRecord]]:
+    """流式读取无表头 TSV，按固定 chunk_size 产出记录批次（兼容旧调用/测试）。"""
     with path.open("r", encoding="utf-8", newline="") as file:
         rows = (row for row in csv.reader(file, delimiter="\t") if row)
         for batch in batched(rows, chunk_size):
             yield [normalize_input_row(row) for row in batch]
+
+
+@dataclass
+class _WorkItem:
+    row_no: int
+    record: DialogueRecord
+    stage: str = STAGE_REASON
+    reject_reason: str = ""
+    analytical_process: str = ""
+
+
+class _LegacyResult:
+    """兼容只实现 batch() 的旧客户端（含离线测试假客户端）。"""
+
+    def __init__(self, text: str, validate: Callable[[str], bool] | None) -> None:
+        self.text = text or ""
+        self.error = ""
+        ok = bool(self.text.strip()) and (validate(self.text) if validate else True)
+        if not ok:
+            self.error = "模型返回空内容或格式不合规"
+        self.ok = ok
+
+
+def _has_reason(text: str) -> bool:
+    return bool(parse_model_json(text).get("reject_reason"))
+
+
+def _has_label(text: str) -> bool:
+    parsed = parse_model_json(text)
+    try:
+        number = int(parsed.get("label_idx"))
+    except (TypeError, ValueError):
+        return False
+    return 1 <= number <= len(LABELS)
 
 
 @dataclass(frozen=True)
@@ -71,88 +140,263 @@ class DialogueAnalyzer:
     client: "ModelClient"
     settings: Settings
 
+    # ---- 预算与渲染 ----
+    def _max_item_chars(self) -> int:
+        budget = request_budget(self.settings.model, REJECTION_REASON_PROMPT)
+        return max(64, int(budget.usable / max(self.settings.model.tokens_per_char, 0.01) * 0.85))
+
+    @staticmethod
+    def _clip(text: str, limit: int) -> str:
+        return text if limit <= 0 or len(text) <= limit else text[:limit]
+
+    def _render_reason(self, item: _WorkItem) -> str:
+        limit = self._max_item_chars()
+        return REJECTION_REASON_PROMPT.render(
+            seat_text=self._clip(item.record.seat_text, limit),
+            user_text=self._clip(item.record.user_text, limit),
+        )
+
+    def _batches(
+        self,
+        items: Iterable[_WorkItem],
+        prompt,
+        render: Callable[[_WorkItem], str],
+        legacy_size: int,
+    ) -> Iterator[list[_WorkItem]]:
+        max_items = self.settings.max_items(legacy_size)
+        if not self.settings.dynamic_chunking:
+            yield from batched(iter(items), legacy_size or max_items or 12)
+            return
+        budget = replace(batch_budget(self.settings.model), max_items=max_items)
+        # 估算文本带上 system，贴近 ModelClient.estimate_tokens 的口径
+        estimate = lambda item: prompt.system + render(item)
+        yield from pack_by_budget(items, render=estimate, budget=budget)
+
+    # ---- 模型调用（兼容旧客户端 + 硬时限） ----
+    async def _batch_checked(
+        self,
+        prompt,
+        contents: Sequence[str],
+        validate: Callable[[str], bool] | None,
+        deadline: Deadline,
+    ):
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise ProcessingDeadlineExceeded("单文件处理时限已到")
+        checked = getattr(self.client, "batch_checked", None)
+        try:
+            if checked is not None:
+                return await asyncio.wait_for(
+                    checked(prompt, contents, validate=validate), timeout=remaining
+                )
+            raws = await asyncio.wait_for(self.client.batch(prompt, contents), timeout=remaining)
+            return [_LegacyResult(text, validate) for text in raws]
+        except asyncio.TimeoutError as exc:
+            raise ProcessingDeadlineExceeded("模型调用超过单文件最大处理时间") from exc
+
+    async def _process_batch(
+        self, items: list[_WorkItem], deadline: Deadline
+    ) -> tuple[dict[int, tuple[str, ...]], list[FailureItem]]:
+        rows: dict[int, tuple[str, ...]] = {}
+        failures: list[FailureItem] = []
+
+        need_reason = [item for item in items if item.stage == STAGE_REASON]
+        if need_reason:
+            contents = [self._render_reason(item) for item in need_reason]
+            results = await self._batch_checked(
+                REJECTION_REASON_PROMPT, contents, _has_reason, deadline
+            )
+            for item, result in zip(need_reason, results):
+                if not result.ok:
+                    failures.append(
+                        FailureItem.from_record(
+                            item.row_no, item.record,
+                            stage=STAGE_REASON, last_error=result.error,
+                        )
+                    )
+                    continue
+                parsed = parse_model_json(result.text)
+                item.reject_reason = str(parsed.get("reject_reason") or DEFAULT_REASON)
+                item.analytical_process = str(parsed.get("analytical_process") or "")
+                item.stage = STAGE_RETARGET
+
+        retargets = [item for item in items if item.stage == STAGE_RETARGET]
+        if retargets:
+            labels_text = "\n".join(
+                f"{index + 1}. {label}" for index, label in enumerate(LABELS)
+            )
+            contents = [
+                LABEL_RETARGET_PROMPT.render(
+                    output_labels=labels_text, input_label=item.reject_reason
+                )
+                for item in retargets
+            ]
+            results = await self._batch_checked(
+                LABEL_RETARGET_PROMPT, contents, _has_label, deadline
+            )
+            for item, result in zip(retargets, results):
+                if not result.ok:
+                    failures.append(
+                        FailureItem.from_record(
+                            item.row_no, item.record,
+                            stage=STAGE_RETARGET,
+                            reject_reason=item.reject_reason,
+                            analytical_process=item.analytical_process,
+                            last_error=result.error,
+                        )
+                    )
+                    continue
+                try:
+                    number = int(parse_model_json(result.text).get("label_idx"))
+                except (TypeError, ValueError):
+                    number = 0
+                reason = (
+                    LABELS[number - 1]
+                    if 1 <= number <= len(LABELS)
+                    else item.reject_reason
+                )
+                record = item.record
+                rows[item.row_no] = AnalysisResult(
+                    phone=record.phone,
+                    user_dialogue=mask_phone_numbers(record.user_text),
+                    seat_dialogue=mask_phone_numbers(record.seat_text),
+                    analytical_process=item.analytical_process,
+                    reject_reason=reason,
+                    business_type=record.business_type,
+                    date_value=record.date_value,
+                    strategy_id=record.strategy_id,
+                ).as_row()
+        return rows, failures
+
+    # ---- 失败文件补跑 ----
+    @staticmethod
+    def _to_work(item: FailureItem) -> _WorkItem:
+        return _WorkItem(
+            row_no=item.row_no,
+            record=item.dialogue_record(),
+            stage=item.stage,
+            reject_reason=item.reject_reason,
+            analytical_process=item.analytical_process,
+        )
+
+    async def _drain(
+        self,
+        failures: dict[int, FailureItem],
+        queue: FailureQueue,
+        progress: ProgressStore,
+        done: dict[int, tuple[str, ...]],
+        deadline: Deadline,
+        counter: list[int],
+    ) -> None:
+        settings = self.settings
+        interval = settings.failure_retry_interval_seconds
+        while failures:
+            deadline.ensure()
+            await asyncio.sleep(min(interval, deadline.remaining()))
+            deadline.ensure()
+            counter[0] += 1
+            items = [self._to_work(item) for item in failures.values()]
+            new_rows: dict[int, tuple[str, ...]] = {}
+            still: dict[int, FailureItem] = {}
+            for batch in self._batches(
+                iter(items), REJECTION_REASON_PROMPT,
+                self._render_reason, settings.dialogue_chunk_size,
+            ):
+                deadline.ensure()
+                rows, fails = await self._process_batch(batch, deadline)
+                new_rows.update(rows)
+                for failure in fails:
+                    still[failure.row_no] = failure
+
+            done.update(new_rows)
+            progress.append(new_rows)
+            for row_no in new_rows:
+                failures.pop(row_no, None)
+            for failure in still.values():
+                previous = failures.get(failure.row_no)
+                failure.attempts = (previous.attempts if previous else 0) + 1
+                failures[failure.row_no] = failure
+            queue.save(failures.values())
+            logger.info(
+                "失败补跑第 %d 轮：成功 %d 条，剩余 %d 条，剩余处理时间 %.0fs",
+                counter[0], len(new_rows), len(failures), deadline.remaining(),
+            )
+            interval = min(interval * 2, settings.failure_retry_max_interval_seconds)
+
+    # ---- 主流程 ----
     async def run(self, date_str: str) -> AnalyzerOutcome:
         settings = self.settings
-        input_path = settings.input_path(date_str)
-        csv_path = settings.csv_path(date_str)
         settings.ensure_directories()
+        started = time.monotonic()
+        deadline = Deadline(settings.max_file_process_seconds)
+        csv_path = settings.csv_path(date_str)
+        input_path = settings.input_path(date_str)
+        progress = ProgressStore(settings.progress_path(date_str))
+        queue = FailureQueue(settings.failure_path(date_str))
 
-        # 同日重跑时清掉旧明细，避免追加到上一次结果。
-        # 不预创建空文件：只有真要写第一行记录时才打开输出流；空输入则文件保持不存在，
-        # 下游 _read_details 与 SFTP 回传都已有「文件不存在」兜底。
-        csv_path.unlink(missing_ok=True)
-        logger.info("开始单条对话分析: %s → %s", input_path, csv_path)
-
+        done = progress.load()
+        failures = queue.load()
         business_types: set[str] = set()
-        output = None
-        writer = None
+        retried = [0]
+        logger.info(
+            "开始单条对话分析: %s（已完成 %d 行，待补跑 %d 行，单文件上限 %.0fs）",
+            input_path, len(done), len(failures), settings.max_file_process_seconds,
+        )
+
+        def pending_items() -> Iterator[_WorkItem]:
+            for row_no, record in enumerate(iter_input_records(input_path)):
+                business_types.add(record.business_type)
+                if row_no in done or row_no in failures:
+                    continue
+                yield _WorkItem(row_no, record)
+
         try:
-            for records in iter_input_batches(input_path, settings.dialogue_chunk_size):
-                business_types.update(record.business_type for record in records)
+            for batch in self._batches(
+                pending_items(), REJECTION_REASON_PROMPT,
+                self._render_reason, settings.dialogue_chunk_size,
+            ):
+                deadline.ensure()
+                rows, fails = await self._process_batch(batch, deadline)
+                done.update(rows)
+                progress.append(rows)
+                for failure in fails:
+                    failures[failure.row_no] = failure
+                queue.save(failures.values())
 
-                user_contents = [
-                    REJECTION_REASON_PROMPT.render(
-                        seat_text=record.seat_text, user_text=record.user_text
-                    )
-                    for record in records
-                ]
-                # 限流统一由 ModelClient 内的 TPMLimiter 按 token 用量预约
-                raw_results = await self.client.batch(REJECTION_REASON_PROMPT, user_contents)
+            if failures:
+                await self._drain(failures, queue, progress, done, deadline, retried)
+        except ProcessingDeadlineExceeded:
+            queue.save(failures.values())
+            logger.error(
+                "[%s] 超过单文件最大处理时间 %.1fs，失败文件 %s 已保留，待下轮续跑",
+                date_str, settings.max_file_process_seconds, queue.path,
+            )
+            raise
 
-                reasons: list[str] = []
-                analyses: list[str] = []
-                for raw in raw_results:
-                    parsed = parse_model_json(raw)
-                    reasons.append(str(parsed.get("reject_reason") or DEFAULT_REASON))
-                    analyses.append(str(parsed.get("analytical_process") or ""))
+        # 失败队列已清空 → 按输入顺序物化最终明细（原子替换，不产生半成品）
+        if not done:
+            csv_path.unlink(missing_ok=True)
+            logger.info("[%s] 当日无记录，不生成明细文件", date_str)
+        else:
+            tmp = csv_path.with_name(csv_path.name + ".tmp")
+            with tmp.open("w", encoding="utf-8", newline="") as file:
+                writer = csv.writer(file, delimiter="\t", lineterminator="\n")
+                for row_no in sorted(done):
+                    writer.writerow(done[row_no])
+            os.replace(tmp, csv_path)
 
-                reasons = await self._retarget(reasons)
-                rows = [
-                    AnalysisResult(
-                        phone=record.phone,
-                        user_dialogue=mask_phone_numbers(record.user_text),
-                        seat_dialogue=mask_phone_numbers(record.seat_text),
-                        analytical_process=analysis,
-                        reject_reason=reason,
-                        business_type=record.business_type,
-                        date_value=record.date_value,
-                        strategy_id=record.strategy_id,
-                    ).as_row()
-                    for record, analysis, reason in zip(records, analyses, reasons)
-                ]
-
-                if writer is None:
-                    output = csv_path.open("w", encoding="utf-8", newline="")
-                    writer = csv.writer(output, delimiter="\t", lineterminator="\n")
-                # csv.writer 没有 header 概念，写入的第一行必然是数据行；
-                # 列顺序由 AnalysisResult.as_row() 唯一决定，与 WA0233 输出标准一致。
-                writer.writerows(rows)
-        finally:
-            if output is not None:
-                output.close()
-
-        logger.info("单条对话分析完毕，共 %d 种业务类型", len(business_types))
-        return AnalyzerOutcome(csv_path=csv_path, business_types=frozenset(business_types))
-
-    async def _retarget(self, reasons: list[str]) -> list[str]:
-        """把自由标签映射到标准标签序号；越界或异常保留原标签。"""
-        labels_text = "\n".join(f"{index + 1}. {label}" for index, label in enumerate(LABELS))
-        user_contents = [
-            LABEL_RETARGET_PROMPT.render(output_labels=labels_text, input_label=reason)
-            for reason in reasons
-        ]
-        raw_results = await self.client.batch(LABEL_RETARGET_PROMPT, user_contents)
-
-        retargeted: list[str] = []
-        for original, raw in zip(reasons, raw_results):
-            index = parse_model_json(raw).get("label_idx")
-            try:
-                number = int(index)
-            except (TypeError, ValueError):
-                retargeted.append(original)
-                continue
-            if 1 <= number <= len(LABELS):
-                retargeted.append(LABELS[number - 1])
-            else:
-                retargeted.append(original)
-        return retargeted
+        progress.clear()
+        queue.save([])
+        duration = time.monotonic() - started
+        logger.info(
+            "单条对话分析完毕：%d 行明细，%d 种业务类型，补跑 %d 轮，耗时 %.1fs",
+            len(done), len(business_types), retried[0], duration,
+        )
+        return AnalyzerOutcome(
+            csv_path=csv_path,
+            business_types=frozenset(business_types),
+            failed_count=0,
+            retried_count=retried[0],
+            duration_seconds=duration,
+            incomplete=False,
+        )
