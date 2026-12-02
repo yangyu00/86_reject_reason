@@ -77,10 +77,10 @@ class DialogueAnalyzer:
         settings.ensure_directories()
 
         columns = list(AnalysisResult.COLUMNS)
-        # 下游按位置解析明细文件：直接生成无表头文件（列顺序见 AnalysisResult.COLUMNS）
-        pd.DataFrame(columns=columns).to_csv(
-            csv_path, index=False, sep="\t", header=False
-        )
+        # 下游按位置解析明细文件：成品必须无表头（列顺序见 AnalysisResult.COLUMNS）。
+        # 直接创建空文件，不经过 pd.DataFrame(columns=...).to_csv：初始化不再依赖 pandas
+        # 对空 DataFrame 的写出行为，从源头杜绝首行出现列名。
+        csv_path.write_text("", encoding="utf-8")
         logger.info("开始单条对话分析: %s → %s", input_path, csv_path)
 
         business_types: set[str] = set()

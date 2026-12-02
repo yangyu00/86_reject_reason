@@ -27,8 +27,16 @@ def read_input_sample() -> pd.DataFrame:
 
 
 def read_output_sample() -> pd.DataFrame:
-    # 截图中的明细样例带表头行，便于人工核对列名；程序产物为 header=False
-    return pd.read_csv(OUTPUT_SAMPLE, sep="\t", dtype=str, keep_default_na=False)
+    # 单条分析明细为无表头 8 列，必须按位置读取并显式命名；
+    # 若用默认 header='infer'，第一条记录会被误当成表头（10 行变 9 行）。
+    return pd.read_csv(
+        OUTPUT_SAMPLE,
+        sep="\t",
+        header=None,
+        names=list(AnalysisResult.COLUMNS),
+        dtype=str,
+        keep_default_na=False,
+    )
 
 
 class IoSamplesTest(unittest.TestCase):
@@ -56,6 +64,12 @@ class IoSamplesTest(unittest.TestCase):
         self.assertTrue(set(df["业务类型"]) <= set(DEFAULT_BUSINESS_TYPES))
         self.assertIn("busi_1110", set(df["策略id"]))
         self.assertIn("busi_1111", set(df["策略id"]))
+
+    def test_output_sample_has_no_header_row(self):
+        lines = OUTPUT_SAMPLE.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 10)  # 10 条记录，没有额外的表头行
+        self.assertNotEqual(lines[0], "\t".join(AnalysisResult.COLUMNS))
+        self.assertEqual(lines[0].split("\t")[0], "18769794521")
 
     def test_output_sample_columns_and_rows(self):
         self.assertTrue(OUTPUT_SAMPLE.is_file(), "缺少 io_samples/WA023320261201000000.csv")

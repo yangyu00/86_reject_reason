@@ -147,6 +147,24 @@ class AnalyzerTest(unittest.TestCase):
             self.assertEqual(df.iloc[0, 6], "26112511191288520846748")  # 日期
             self.assertEqual(df.iloc[0, 7], "1396081")                 # 策略id
 
+    def test_detail_file_has_no_header_row(self):
+        """回归：单条分析产物首行必须是记录，不能是列名行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
+                f.write("13800000001\t用户说不需要\t客服推销套餐\t修复\t26112511191288520846748\t1396081\n")
+                f.write("13800000002\t用户说太贵\t客服推销宽带\t修复\t26112309014779720833869\t1402802\n")
+
+            outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
+
+            lines = outcome.csv_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)                       # 2 条记录，没有额外的表头行
+            self.assertNotEqual(lines[0], "\t".join(AnalysisResult.COLUMNS))
+            self.assertTrue(lines[0].startswith("13800000001\t"))
+            df = pd.read_csv(outcome.csv_path, sep="\t", header=None, dtype=str)
+            self.assertEqual(df.shape, (2, 8))
+
 
 class InputLayoutTest(unittest.TestCase):
     """输入文件列数变化：4 / 6 / 8 列都映射到规范列，空值标记归一化为空串。"""
@@ -190,9 +208,8 @@ class SummarizerTest(unittest.TestCase):
             settings = make_settings(Path(tmp))
             settings.ensure_directories()
             csv_path = settings.csv_path(DATE_STR)
-            pd.DataFrame(columns=list(AnalysisResult.COLUMNS)).to_csv(
-                csv_path, index=False, sep="\t", header=False
-            )
+            # 明细契约：无表头；直接创建空文件，不经 pandas 空 DataFrame
+            csv_path.write_text("", encoding="utf-8")
             repo = FakeRepository()
 
             paths = asyncio.run(
