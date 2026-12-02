@@ -1,7 +1,7 @@
-"""用 io_samples/ 目录里的输入样例与明细输出样例做对照核验（离线）。
+"""用 io_samples/ 两份样例做对照核验（离线）。
 
-输入样例后缀为 .csv（项目旧版为 .AVL），但内容始终是制表符 \t 分隔的 TSV，
-不是逗号分隔的 CSV；下面所有 read_csv 都必须显式带 sep="\\t"。
+上游标准：F0917420261201000000.csv，6 列制表符分隔、无表头 TSV；
+输出标准：WA023320261201000000.csv，8 列制表符分隔、无表头 TSV。
 """
 
 from __future__ import annotations
@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from reject_reason.models import AnalysisResult
-from reject_reason.services.analyzer import normalize_input_chunk
+from reject_reason.models import INPUT_COLUMNS, AnalysisResult
+from reject_reason.services.analyzer import normalize_input_row
 from reject_reason.settings import DEFAULT_BUSINESS_TYPES
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,13 +21,23 @@ OUTPUT_SAMPLE = ROOT / "io_samples" / "WA023320261201000000.csv"
 
 
 def read_input_sample() -> pd.DataFrame:
-    return normalize_input_chunk(
-        pd.read_csv(INPUT_SAMPLE, sep="\t", header=None, dtype=str, keep_default_na=False)
+    """按 F0917 上游标准逐行归一化，组装成 6 列规范表。"""
+    raw = pd.read_csv(INPUT_SAMPLE, sep="\t", header=None, dtype=str, keep_default_na=False)
+    records = [normalize_input_row(row) for row in raw.itertuples(index=False, name=None)]
+    return pd.DataFrame(
+        [
+            (
+                record.phone, record.user_text, record.seat_text,
+                record.business_type, record.date_value, record.strategy_id,
+            )
+            for record in records
+        ],
+        columns=list(INPUT_COLUMNS),
     )
 
 
 def read_output_sample() -> pd.DataFrame:
-    # 单条分析明细为无表头 8 列，必须按位置读取并显式命名；
+    # WA0233 输出为无表头 8 列，必须按位置读取并显式命名；
     # 若用默认 header='infer'，第一条记录会被误当成表头（10 行变 9 行）。
     return pd.read_csv(
         OUTPUT_SAMPLE,
@@ -40,14 +50,15 @@ def read_output_sample() -> pd.DataFrame:
 
 
 class IoSamplesTest(unittest.TestCase):
-    def test_input_sample_matches_new_input_contract(self):
+    def test_input_sample_is_the_six_column_standard(self):
         self.assertTrue(INPUT_SAMPLE.is_file(), "缺少 io_samples/F0917420261201000000.csv")
-        self.assertEqual(INPUT_SAMPLE.suffix, ".csv")  # 旧版为 .AVL；后缀变了，分隔符没变
+        self.assertEqual(INPUT_SAMPLE.suffix, ".csv")
         # 后缀是 .csv，但必须按制表符解析；若误用逗号分隔会解析成 1 列
         raw = pd.read_csv(INPUT_SAMPLE, sep="\t", header=None, dtype=str, keep_default_na=False)
-        self.assertEqual(raw.shape, (10, 6))  # 无表头、6 列、10 条记录
+        self.assertEqual(raw.shape, (10, len(INPUT_COLUMNS)))  # 无表头、6 列、10 条记录
 
         df = read_input_sample()
+        self.assertEqual(tuple(df.columns), INPUT_COLUMNS)
         self.assertEqual(df.loc[0, "手机号"], "18769794521")
         self.assertEqual(df.loc[0, "业务类型"], "升档融权益")
         self.assertEqual(df.loc[0, "日期"], "26112511191288520846748")

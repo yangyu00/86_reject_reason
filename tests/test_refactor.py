@@ -16,7 +16,7 @@ import pandas as pd
 from reject_reason.dotenv import apply_env_file, parse_env_file
 from reject_reason.infra.model_client import ModelClient
 from reject_reason.infra.rate_limiter import TPMLimiter, estimate_tokens
-from reject_reason.models import AnalysisResult
+from reject_reason.models import INPUT_COLUMNS, AnalysisResult
 from reject_reason.prompts import (
     LABELS,
     LABEL_RETARGET_PROMPT,
@@ -28,7 +28,6 @@ from reject_reason.scheduler import next_run_delay
 from reject_reason.services.analyzer import (
     DialogueAnalyzer,
     iter_input_batches,
-    normalize_input_chunk,
     normalize_input_row,
 )
 from reject_reason.services.pipeline import Pipeline
@@ -220,40 +219,40 @@ class AnalyzerTest(unittest.TestCase):
             self.assertEqual(df.loc[0, "客服对话"], "客服\t对话")
 
 
-class InputLayoutTest(unittest.TestCase):
-    """输入文件列数变化：4 / 6 / 8 列都映射到规范列，空值标记归一化为空串。"""
+class InputContractTest(unittest.TestCase):
+    """上游标准固定为 F0917 的 6 列；非 6 列一律报错，不再兼容其他形态。"""
 
-    def test_six_columns_current_input(self):
-        raw = pd.DataFrame([
-            ["13800000001", "用户说不需要", r"\N", "套餐升档",
-             "26112511191288520846748", "1396081"],
-        ])
-        df = normalize_input_chunk(raw)
-        self.assertEqual(df.loc[0, "业务类型"], "套餐升档")
-        self.assertEqual(df.loc[0, "日期"], "26112511191288520846748")
-        self.assertEqual(df.loc[0, "策略id"], "1396081")
-        self.assertEqual(df.loc[0, "客服对话"], "")
+    def test_six_column_input_and_null_normalization(self):
+        record = normalize_input_row(
+            ["13800000001", "用户说不需要", "\\N", "套餐升档",
+             "26112511191288520846748", "1396081"]
+        )
+        self.assertEqual(record.phone, "13800000001")
+        self.assertEqual(record.user_text, "用户说不需要")
+        self.assertEqual(record.seat_text, "")            # 空值标记归一化
+        self.assertEqual(record.business_type, "套餐升档")
+        self.assertEqual(record.date_value, "26112511191288520846748")
+        self.assertEqual(record.strategy_id, "1396081")
 
-    def test_four_columns_legacy(self):
-        df = normalize_input_chunk(pd.DataFrame([
-            ["13800000001", "用户说不需要", "客服推销套餐", "修复"],
-        ]))
-        self.assertEqual(df.loc[0, "业务类型"], "修复")
-        self.assertEqual(df.loc[0, "日期"], "")
-        self.assertEqual(df.loc[0, "策略id"], "")
+    def test_business_type_is_stripped(self):
+        record = normalize_input_row(["1", "用户", "客服", " 修复 ", "2611", "1"])
+        self.assertEqual(record.business_type, "修复")
 
-    def test_eight_columns_with_prefilled_slots(self):
-        df = normalize_input_chunk(pd.DataFrame([
-            ["13800000001", "用户说不需要", "客服推销套餐", "过程", "原因",
-             "流量包", "26112309014779720833869", "busi_1110"],
-        ]))
-        self.assertEqual(df.loc[0, "业务类型"], "流量包")
-        self.assertEqual(df.loc[0, "日期"], "26112309014779720833869")
-        self.assertEqual(df.loc[0, "策略id"], "busi_1110")
+    def test_non_six_columns_raise(self):
+        for row in (
+            ["a", "b", "c"],                                               # 3 列
+            ["1", "用户", "客服", "修复"],                                  # 旧 4 列
+            ["1", "用户", "客服", "过程", "原因", "流量包", "2612", "busi_1110"],  # 旧 8 列
+        ):
+            with self.subTest(columns=len(row)), self.assertRaises(ValueError):
+                normalize_input_row(row)
 
-    def test_unsupported_column_count_raises(self):
-        with self.assertRaises(ValueError):
-            normalize_input_chunk(pd.DataFrame([["a", "b", "c"]]))
+    def test_column_names_match_f0917_standard(self):
+        self.assertEqual(len(INPUT_COLUMNS), 6)
+        self.assertEqual(
+            INPUT_COLUMNS,
+            ("手机号", "用户对话", "客服对话", "业务类型", "日期", "策略id"),
+        )
 
 
 class StreamingIOTest(unittest.TestCase):
@@ -275,26 +274,17 @@ class StreamingIOTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(batched([], 0))
 
-    def test_normalize_input_row_layouts(self):
-        row = ["13800000001", "用户说不需要", r"\N", "套餐升档", "2611", "1396081"]
-        record = normalize_input_row(row)
+    def test_normalize_input_row_follows_six_column_standard(self):
+        record = normalize_input_row(
+            ["13800000001", "用户说不需要", "\\N", "套餐升档", "2611", "1396081"]
+        )
         self.assertEqual(record.phone, "13800000001")
-        self.assertEqual(record.seat_text, "")            # \N 归一化
+        self.assertEqual(record.seat_text, "")            # 空值标记归一化
         self.assertEqual(record.business_type, "套餐升档")
         self.assertEqual(record.strategy_id, "1396081")
 
-        legacy = normalize_input_row(["1", "用户", "客服", " 修复 "])
-        self.assertEqual(legacy.business_type, "修复")    # strip
-        self.assertEqual(legacy.date_value, "")
-
-        upstream = normalize_input_row(
-            ["1", "用户", "客服", "过程", "原因", "流量包", "2612", "busi_1110"]
-        )
-        self.assertEqual(upstream.business_type, "流量包")
-        self.assertEqual(upstream.strategy_id, "busi_1110")
-
         with self.assertRaises(ValueError):
-            normalize_input_row(["a", "b", "c"])
+            normalize_input_row(["1", "用户", "客服", " 修复 "])  # 4 列不再兼容
 
     def test_iter_input_batches_skips_blank_lines_and_streams(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,15 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Sequence
 
-import pandas as pd
-
 from ..models import (
     AnalysisResult,
     AnalyzerOutcome,
     DialogueRecord,
-    INPUT_COLUMNS_4,
-    INPUT_COLUMNS_6,
-    INPUT_COLUMNS_8,
+    INPUT_COLUMNS,
     NULL_TOKENS,
 )
 from ..prompts import LABELS, LABEL_RETARGET_PROMPT, REJECTION_REASON_PROMPT
@@ -30,82 +26,44 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REASON = "短秒挂机"
 
-# 输入文件列数 → 列名。上游列数变化只改这里，不再用 usecols 硬编码位置。
-# 4 列：旧格式；6 列：当前格式（旧 .AVL / 现 .csv 后缀，分隔符仍是 \t，新增 日期 / 策略id）；
-# 8 列：上游预留了待填的 分析过程 / 拒绝原因。
-INPUT_LAYOUTS: dict[int, tuple[str, ...]] = {
-    4: INPUT_COLUMNS_4,
-    6: INPUT_COLUMNS_6,
-    8: INPUT_COLUMNS_8,
-}
-
-# 分析中真正用到的规范列，缺列时补空串
-REQUIRED_INPUT_COLUMNS: tuple[str, ...] = (
-    "手机号", "用户对话", "客服对话", "业务类型", "日期", "策略id",
-)
+# 上游标准固定为 F0917 的 6 列形态，列顺序见 INPUT_COLUMNS；列数不符即报错。
+INPUT_COLUMN_COUNT = len(INPUT_COLUMNS)
 
 
 def normalize_input_row(row: Sequence[str]) -> DialogueRecord:
-    """单行无表头 TSV → 规范记录；列布局校验与 \\N 归一化的唯一入口。
+    """单行无表头 TSV → 规范记录；列数校验与空值归一化的唯一入口。
 
-    兼容 4 / 6 / 8 列上游形态；列数不支持时直接报错，避免把新增列错当成业务类型。
+    上游只认 io_samples/F0917420261201000000.csv 的 6 列形态；列数不符直接报错，
+    避免把新增列错当成业务类型。
     """
-    layout = INPUT_LAYOUTS.get(len(row))
-    if layout is None:
+    if len(row) != INPUT_COLUMN_COUNT:
         raise ValueError(
-            "输入文件列数异常：期望 4 / 6 / 8 列，实际 "
-            f"{len(row)} 列；请核对 avl_origin 下的输入文件"
+            f"输入文件列数异常：期望 {INPUT_COLUMN_COUNT} 列，实际 {len(row)} 列；"
+            "请核对 avl_origin 下的输入文件"
         )
-    values = {
-        name: ("" if value in NULL_TOKENS else value)
-        for name, value in zip(layout, row)
-    }
+    phone, user_text, seat_text, business_type, date_value, strategy_id = (
+        "" if value in NULL_TOKENS else value for value in row
+    )
     return DialogueRecord(
-        phone=values.get("手机号", ""),
-        user_text=values.get("用户对话", ""),
-        seat_text=values.get("客服对话", ""),
-        business_type=values.get("业务类型", "").strip(),
-        date_value=values.get("日期", ""),
-        strategy_id=values.get("策略id", ""),
+        phone=phone,
+        user_text=user_text,
+        seat_text=seat_text,
+        business_type=business_type.strip(),
+        date_value=date_value,
+        strategy_id=strategy_id,
     )
 
 
 def iter_input_batches(path: Path, chunk_size: int) -> Iterator[list[DialogueRecord]]:
     """流式读取无表头 TSV，按 chunk_size 产出记录批次。
 
-    文件名后缀虽为 .csv（旧版 .AVL），内容仍是制表符分隔的 TSV。
+    上游标准见 io_samples/F0917：固定 6 列、制表符分隔、无表头。
     逐行解析、不推断 dtype、不解释表头，内存只保留当前批次；空行自动跳过。
     """
     with path.open("r", encoding="utf-8", newline="") as file:
         rows = (row for row in csv.reader(file, delimiter="\t") if row)
         for batch in batched(rows, chunk_size):
             yield [normalize_input_row(row) for row in batch]
-
-
-def normalize_input_chunk(chunk: pd.DataFrame) -> pd.DataFrame:
-    """DataFrame 兼容入口：逐行复用 normalize_input_row 再组装成 6 列规范表。
-
-    主流程已改为 iter_input_batches 流式读取；此函数保留给测试 / 外部按列核验，
-    与流式路径共用同一套列布局与归一化规则。
-    """
-    records = [
-        normalize_input_row([str(value) for value in row])
-        for row in chunk.itertuples(index=False, name=None)
-    ]
-    return pd.DataFrame(
-        [
-            {
-                "手机号": record.phone,
-                "用户对话": record.user_text,
-                "客服对话": record.seat_text,
-                "业务类型": record.business_type,
-                "日期": record.date_value,
-                "策略id": record.strategy_id,
-            }
-            for record in records
-        ],
-        columns=list(REQUIRED_INPUT_COLUMNS),
-    )
 
 
 @dataclass(frozen=True)
@@ -167,7 +125,7 @@ class DialogueAnalyzer:
                     output = csv_path.open("w", encoding="utf-8", newline="")
                     writer = csv.writer(output, delimiter="\t", lineterminator="\n")
                 # csv.writer 没有 header 概念，写入的第一行必然是数据行；
-                # 列顺序由 AnalysisResult.as_row() 唯一决定。
+                # 列顺序由 AnalysisResult.as_row() 唯一决定，与 WA0233 输出标准一致。
                 writer.writerows(rows)
         finally:
             if output is not None:

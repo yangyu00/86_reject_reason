@@ -114,7 +114,7 @@ class BusinessSummarizer:
     async def _write_suggestions(self, data: pd.DataFrame, ndjson_path: Path) -> None:
         """每 100 条拼一份提示词，攒满并发上限后批量调用并写入 NDJSON。"""
         settings = self.settings
-        # 明细列扩展为 8 列后不再依赖位置索引，按列名取值
+        # WA0233 输出标准按列名取值，不依赖位置索引
         pairs = list(zip(data["拒绝原因"], data["分析过程"]))
         pending: list[str] = []
 

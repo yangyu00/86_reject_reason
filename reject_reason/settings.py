@@ -12,9 +12,9 @@ from typing import ClassVar, Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# 输入文件旧后缀 .AVL、现后缀 .csv，内容始终是 \t 分隔的 TSV；改版后业务类型换成外呼策略口径
-#（见 io_samples/F0917420261201000000.csv），
-# 旧口径仍保留，兼容历史文件；汇总阶段仍按「当日收集类型 ∩ 白名单」取交集。
+# 上游标准 F0917（io_samples/F0917420261201000000.csv）：\t 分隔的 6 列无表头 TSV，
+# 业务类型为外呼策略口径；历史业务类型口径仍保留在白名单中，
+# 汇总阶段按「当日收集类型 ∩ 白名单」取交集。
 DEFAULT_BUSINESS_TYPES = frozenset(
     {
         "升档融权益", "流量包", "中高端风险修复", "套餐升档",
@@ -79,8 +79,8 @@ class Settings:
     input_prefix: str = "F09174"
     output_csv_prefix: str = "WA0233"
     output_txt_prefix: str = "WA0235"
-    # 项目以前上传的是 .AVL 后缀，现在上游改为 .csv；
-    # 文件内容始终是制表符 \t 分隔的 TSV，不是逗号分隔的 CSV，勿因后缀误判分隔符
+    # 上游标准 F0917：文件名后缀为 .csv，内容仍是制表符分隔的无表头 TSV，
+    # 不是逗号分隔的 CSV，勿因后缀误判分隔符
     input_suffix: str = "csv"
 
     local_input_dir: Path = PROJECT_ROOT / "avl_origin"
