@@ -57,5 +57,4 @@ class DailyScheduler:
             result = await self.pipeline.run(date_str)
             logger.info("[%s] 当日任务完成: %s", date_str, result)
         except Exception:
-            # 原实现用装饰器吞掉异常并照常触发回传回调，这里改为显式记录失败
             logger.exception("[%s] 当日任务失败，等待下一轮调度", date_str)

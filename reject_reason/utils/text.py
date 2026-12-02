@@ -43,7 +43,7 @@ def _try_loads(payload: str) -> Any | None:
 
 
 def _payload_candidates(text: str) -> Iterator[str]:
-    """按优先级给出候选 JSON 文本：代码块 → 首个花括号片段 → 全文。"""
+    """按优先级给出候选 JSON 文本：代码块 → 首个花括号片段 → 首尾花括号整段 → 全文。"""
     block = _JSON_BLOCK_RE.search(text)
     if block:
         yield block.group(1)

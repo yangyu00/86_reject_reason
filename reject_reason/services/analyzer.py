@@ -34,7 +34,7 @@ class DialogueAnalyzer:
         csv_path = settings.csv_path(date_str)
         settings.ensure_directories()
 
-        # 下游按位置解析明细文件：直接生成无表头文件，不再「先写表头再删表头」
+        # 下游按位置解析明细文件：直接生成无表头文件
         pd.DataFrame(columns=list(AnalysisResult.COLUMNS)).to_csv(
             csv_path, index=False, sep="\t", header=False
         )
@@ -115,7 +115,6 @@ class DialogueAnalyzer:
             except (TypeError, ValueError):
                 retargeted.append(original)
                 continue
-            # 原实现未校验下界，label_idx=0 会被 -1 取到最后一个标签，这里修正
             if 1 <= number <= len(LABELS):
                 retargeted.append(LABELS[number - 1])
             else:

@@ -1,4 +1,4 @@
-"""提示词层：显式导出，业务侧直接 import 具体常量，不再依赖动态注册与魔法下标。"""
+"""提示词层：显式导出，业务侧直接 import 具体常量。"""
 
 from .base import Prompt
 from .label_retarget import LABEL_RETARGET_PROMPT
