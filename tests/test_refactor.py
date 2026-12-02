@@ -256,7 +256,7 @@ class InputContractTest(unittest.TestCase):
 
 
 class StreamingIOTest(unittest.TestCase):
-    """标准库 csv 流式读取 + 惰性分批，替代 pandas 分块读取。"""
+    """标准库 csv 流式读取 + 惰性分批。"""
 
     def test_batched_is_lazy_and_unbounded(self):
         consumed: list[int] = []

@@ -54,7 +54,7 @@ class ModelSettings:
     timeout_seconds: float = 120.0
     verify_ssl: bool = False
 
-    # TPM 自适应限流：按用量预约，不再按块固定等待
+    # TPM 自适应限流：按用量预约
     tpm_limit: int = 100_000                    # 服务端额度：10 万 tokens/分钟
     tpm_window_seconds: float = 60.0           # 滑动窗口长度
     tpm_safety_ratio: float = 0.9              # 有效额度 = tpm_limit × ratio
@@ -80,7 +80,7 @@ class Settings:
     # 调度与分块（TPM 限流参数集中在 ModelSettings）
     update_hour: int = 19
     retry_interval_seconds: float = 600.0
-    # 0 = 不按条数硬限，完全交给 token 预算；>0 作为兼容旧配置的硬上限
+    # 0 = 不按条数硬限，完全交给 token 预算；>0 作为条数硬上限
     dialogue_chunk_size: int = 0
     summary_chunk_size: int = 0
     induction_batch_size: int = 0

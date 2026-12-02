@@ -1,8 +1,8 @@
 # 86_reject_reason 优化说明（v0.3）
 
-> 目标链路不变：SFTP 捞取当日 F0917 → `DialogueAnalyzer` 逐条识别 →
+> 链路：SFTP 捞取当日 F0917 → `DialogueAnalyzer` 逐条识别 →
 > `BusinessSummarizer` 按业务汇总 → 生成 WA0233 明细 / WA0235 汇总 → MySQL 入库 → 回传 SFTP。
-> 下面所有改动都在这条链路上做增强，输入输出契约（6 列 TSV / 8 列无表头明细 / WA0235 三段格式）保持逐字兼容。
+> 输入输出契约：6 列 TSV / 8 列无表头明细 / WA0235 三段格式。
 
 ## 1. 取数与产物定时清理（默认保留 30 天）
 
@@ -35,7 +35,7 @@
 
 ## 3. 模型失败重试 + 失败文件补跑
 
-**模型层**（`infra/model_client.py`）：把 429 专属重试扩成统一重试——429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规都走指数退避 + 抖动；新增 `complete_checked` / `batch_checked` 返回 `ModelResult(ok, text, error)`，业务层能精确知道哪一条失败；旧 `complete` / `batch` 签名与「失败返回空串兜底」语义保留。
+**模型层**（`infra/model_client.py`）：429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规都走指数退避 + 抖动；`complete_checked` / `batch_checked` 返回 `ModelResult(ok, text, error)`，业务层能精确知道哪一条失败；`complete` / `batch` 返回空串兜底。
 
 **业务层**（`services/analyzer.py` + `failure_queue.py` + `progress.py`）：
 
@@ -46,7 +46,7 @@
 5. 跨轮次续跑：下一轮读进度文件跳过已完成行，只处理失败行，不重复调模型；
 6. 失败文件清空后，按 `row_no` 排序一次性物化 WA0233（先写 `.tmp` 再 `os.replace`），保证与输入逐行对应、无表头、无半成品；队列非空绝不回传。
 
-## 4. 动态分段汇总（不再固定 100 条）
+## 4. 动态分段汇总
 
 新增 `services/token_budget.py`：
 
@@ -57,13 +57,13 @@
 
 按**每条实际渲染长度**贪心装桶，短文本多装、长文本少装，尽量用满上下文、减少分段与归纳轮次。三处全部动态化：
 
-| 环节 | 旧策略 | 新策略 |
-| --- | --- | --- |
-| 阶段一分批 | 固定 12 条 | 按 TPM 窗口 token 预算攒批；单条按上下文预算截断提示词（不影响输出原文） |
-| 阶段二分段建议 | 固定 100 条 | 按上下文预算拼段 |
-| 阶段二分层归纳 | 固定 10 条 | 按上下文预算合并 |
+| 环节 | 策略 |
+| --- | --- |
+| 阶段一分批 | 按 TPM 窗口 token 预算攒批；单条按上下文预算截断提示词（不影响输出原文） |
+| 阶段二分段建议 | 按上下文预算拼段 |
+| 阶段二分层归纳 | 按上下文预算合并 |
 
-`RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` 保留为**条数硬上限**，默认改成 `0`（不限）；想退回固定条数，填正数即可。`RR_DYNAMIC_CHUNKING=false` 可整体退回旧行为。`PRODUCT_OPT_PART_PROMPT` 里写死的「已知 100 条」也改成动态表述。
+`RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` 为**条数硬上限**，默认 `0`（不限）；填正数即按条数上限分块。`RR_DYNAMIC_CHUNKING=false` 关闭动态分块。`PRODUCT_OPT_PART_PROMPT` 的提示词说明条数由上下文预算动态决定。
 
 ## 5. 顺手做的其他加固
 
@@ -75,24 +75,24 @@
 
 ## 6. 新增/修改文件
 
-| 文件 | 变化 |
+| 文件 | 职责 |
 | --- | --- |
-| `services/token_budget.py` | 新增：动态预算与贪心装桶 |
-| `services/failure_queue.py` | 新增：失败文件 JSONL 队列 |
-| `services/progress.py` | 新增：逐行进度文件 |
-| `infra/retention.py` | 新增：本地 + 远端保留期清理 |
-| `infra/model_client.py` | 重写：统一重试 + `*_checked` 接口 |
-| `infra/sftp_client.py` | 重写：原子取数/回传 + `prune_remote` |
-| `services/analyzer.py` | 重写：时限、重试、补跑、续跑、按序落盘 |
-| `services/summarizer.py` | 重写：动态分段与归纳 |
+| `services/token_budget.py` | 动态预算与贪心装桶 |
+| `services/failure_queue.py` | 失败文件 JSONL 队列 |
+| `services/progress.py` | 逐行进度文件 |
+| `infra/retention.py` | 本地 + 远端保留期清理 |
+| `infra/model_client.py` | 统一重试 + `*_checked` 接口 |
+| `infra/sftp_client.py` | 原子取数/回传 + `prune_remote` |
+| `services/analyzer.py` | 时限、重试、补跑、续跑、按序落盘 |
+| `services/summarizer.py` | 动态分段与归纳 |
 | `services/pipeline.py` / `scheduler.py` / `__main__.py` | 不完整不回传、定时清理、CLI |
-| `settings.py` / `models.py` / `.env.example` / `README.md` | 配置与契约扩展 |
-| `tests/test_optimizations.py` | 新增：预算分桶、失败队列、重试补跑、超时、续跑、清理、模型重试、动态分段 |
+| `settings.py` / `models.py` / `.env.example` / `README.md` | 配置与契约 |
+| `tests/test_optimizations.py` | 预算分桶、失败队列、重试补跑、超时、续跑、清理、模型重试、动态分段 |
 
 ## 7. 验证
 
 ```bash
-python -m unittest discover -s tests -v     # 原有 47 项 + 新增优化项，全部离线通过
+python -m unittest discover -s tests -v     # 全部离线通过
 python -m reject_reason --cleanup-only      # 只跑清理
 RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only   # 演练清理
 ```

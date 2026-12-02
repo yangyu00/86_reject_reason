@@ -94,7 +94,7 @@ def iter_input_records(path: Path) -> Iterator[DialogueRecord]:
 
 
 def iter_input_batches(path: Path, chunk_size: int) -> Iterator[list[DialogueRecord]]:
-    """流式读取无表头 TSV，按固定 chunk_size 产出记录批次（兼容旧调用/测试）。"""
+    """流式读取无表头 TSV，按固定 chunk_size 产出记录批次。"""
     with path.open("r", encoding="utf-8", newline="") as file:
         rows = (row for row in csv.reader(file, delimiter="\t") if row)
         for batch in batched(rows, chunk_size):
@@ -111,7 +111,7 @@ class _WorkItem:
 
 
 class _LegacyResult:
-    """兼容只实现 batch() 的旧客户端（含离线测试假客户端）。"""
+    """适配只实现 batch() 的客户端（含离线测试假客户端）。"""
 
     def __init__(self, text: str, validate: Callable[[str], bool] | None) -> None:
         self.text = text or ""
@@ -172,7 +172,7 @@ class DialogueAnalyzer:
         estimate = lambda item: prompt.system + render(item)
         yield from pack_by_budget(items, render=estimate, budget=budget)
 
-    # ---- 模型调用（兼容旧客户端 + 硬时限） ----
+    # ---- 模型调用（硬时限） ----
     async def _batch_checked(
         self,
         prompt,

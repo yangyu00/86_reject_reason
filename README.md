@@ -51,19 +51,24 @@ SFTP 当日对话文件 → 逐条拒绝原因识别 → 标签重定位 → 号
 │   │   ├── model_client.py
 │   │   ├── rate_limiter.py              # TPM 自适应限流器
 │   │   ├── sftp_client.py
-│   │   └── mysql_repository.py
+│   │   ├── mysql_repository.py
+│   │   └── retention.py                 # 保留期清理（本地 + 远端）
 │   ├── services/                        # 业务编排
 │   │   ├── analyzer.py
 │   │   ├── summarizer.py
-│   │   └── pipeline.py
+│   │   ├── pipeline.py
+│   │   ├── token_budget.py              # 上下文/TPM 预算与贪心装桶
+│   │   ├── failure_queue.py             # 失败行 JSONL 队列
+│   │   └── progress.py                  # 逐行进度文件
 │   ├── scheduler.py                     # 每日调度
 │   └── utils/text.py                    # JSON 容错解析 / 脱敏 / 序列分块 / 惰性分批
 └── tests/                               # 离线单元测试
     ├── test_refactor.py                 # 各层单元与流程回归
-    └── test_io_samples.py               # 基于 io_samples/ 三份样例的契约核验
+    ├── test_io_samples.py               # 基于 io_samples/ 三份样例的契约核验
+    └── test_optimizations.py            # 预算分桶 / 失败队列 / 重试补跑 / 清理 / 动态分段
 ```
 
-`.idea/`（IDE 配置）仍随仓库提供，`.gitignore` 已将其忽略；`.env` 按需求随项目提供并参与版本管理，因此 `.gitignore` 不再忽略它。
+`.idea/`（IDE 配置）随仓库提供，`.gitignore` 已将其忽略；`.env` 随仓库提供，未加入 `.gitignore`。
 
 ## 3. 快速开始
 
@@ -78,6 +83,8 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 
 `.env` 已随仓库提供，无需先复制模板。加载规则：**进程里已存在的同名环境变量优先**，临时覆盖不用改文件，例如 `RR_UPDATE_HOUR=21 python -m reject_reason`。加载由 `dotenv.py` 用标准库完成，不新增依赖；日志只打印加载了几个键，不打印任何值。缺项时仍会报错退出（退出码 2），不会带着空配置静默运行。
 
+> 依赖基线：`requirements.txt` 为 aiohttp>=3.8、pandas>=1.5、paramiko>=2.12、PyMySQL>=1.0（`pip install -r requirements.txt` 或 `pip install -e .` 安装）；`pyproject.toml` 要求 Python >=3.9。
+
 > 运行约束：Python `>=3.9`（`pyproject.toml`），单进程常驻 `asyncio` 事件循环；调度时刻与文件名时间戳取进程本地时区（`datetime.now()`），`RR_UPDATE_HOUR=19` 即本地 19:00；并发上限由 `RR_MAX_CONCURRENCY` 控制（默认 8）。
 
 ## 4. 配置
@@ -89,14 +96,16 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 | 调度 | `RR_UPDATE_HOUR` / `RR_RETRY_INTERVAL_SECONDS` | `19` / `600` |
 | TPM 限流 | `RR_MODEL_TPM_LIMIT` / `RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_TOKENS_PER_CHAR` / `RR_MODEL_MAX_429_RETRIES` | `100000` / `0.9` / `1.0` / `3` |
 | 并发 | `RR_MAX_CONCURRENCY` | `8` |
-| 分块 | `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` | `12` / `100` / `10` |
-| SFTP | `RR_SFTP_HOST/PORT/USER/PASSWORD`、`RR_REMOTE_INPUT_DIR`、`RR_REMOTE_OUTPUT_DIR` | 主机/账号/口令无默认且 `Settings.validate()` 必填；两个远端目录分别默认 `/ftpdata2/data_reverse/wangsi/app_file`、`/bassgpfs2/data_reverse/wangsi`，不填即用默认值（不在必填列表） |
-| MySQL | `RR_MYSQL_HOST/PORT/USER/PASSWORD/DB` | 库默认 `reject_reason` |
+| 分块 | `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` | `0` / `0` / `0` |
+| SFTP | `RR_SFTP_HOST/PORT/USER/PASSWORD`、`RR_REMOTE_INPUT_DIR`、`RR_REMOTE_OUTPUT_DIR` | 主机/账号/口令无默认且 `Settings.validate()` 必填；端口默认 `22`；两个远端目录分别默认 `/ftpdata2/data_reverse/wangsi/app_file`、`/bassgpfs2/data_reverse/wangsi`，不填即用默认值（不在必填列表） |
+| MySQL | `RR_MYSQL_HOST/PORT/USER/PASSWORD/DB` | 端口默认 `3306`，库默认 `reject_reason`；主机/账号/口令无默认且 `Settings.validate()` 必填 |
 | 大模型 | `RR_MODEL_NAME/BASE_URL/KEY/TIMEOUT_SECONDS/VERIFY_SSL` | 超时 120s，默认不校验 SSL |
 
-**TPM 自适应限流（替代每块前固定 30 秒 sleep）**：`infra/rate_limiter.py` 维护一个 60 秒滑动窗口，有效额度 = `RR_MODEL_TPM_LIMIT × RR_MODEL_TPM_SAFETY_RATIO`（默认 100000 × 0.9 = 90000 tokens/分钟）。每次请求前按 `len(system + user) × RR_MODEL_TOKENS_PER_CHAR + RR_MODEL_RESERVE_OUTPUT_TOKENS` 预估并原子预约；窗口不足时只等到最早一批预约过期——短块零等待、长块自动多等。响应带 `usage` 时按真实 `total_tokens` 结算（高估退还、低估补记）；服务端仍返回 429 时按 `Retry-After` / 指数退避重试，并在窗口内插入惩罚事件。内网模型 tokenizer 未知，故用「字符比粗估 + 安全系数 + 实测校正」三重保险；若 429 仍频繁，调大 `RR_MODEL_TOKENS_PER_CHAR` 或调小 `RR_MODEL_TPM_SAFETY_RATIO`。窗口长度、输出预留、退避基数分别由 `RR_MODEL_TPM_WINDOW_SECONDS` / `RR_MODEL_RESERVE_OUTPUT_TOKENS` / `RR_MODEL_RETRY_429_BASE_SECONDS` 调整（默认 60s / 1024 / 2s）。旧键 `RR_RATE_LIMIT_SECONDS` 已废弃，若旧 `.env` 仍保留会被忽略。
+> **取值范围与校验**：`Settings.validate()` 还校验 `RR_UPDATE_HOUR` 在 0~23、`RR_MODEL_TPM_LIMIT` > 0、`RR_MODEL_TPM_WINDOW_SECONDS` > 0、`RR_MODEL_TPM_SAFETY_RATIO` 与 `RR_MODEL_BUDGET_SAFETY_RATIO` 在 (0, 1]、`RR_MODEL_TOKENS_PER_CHAR` > 0、`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024、`RR_MODEL_MAX_RETRIES` 与 `RR_MODEL_MAX_429_RETRIES` 非负、`RR_MAX_FILE_PROCESS_SECONDS` > 0、`RR_FAILURE_RETRY_INTERVAL_SECONDS` > 0、`RR_RETENTION_DAYS` >= 1；不满足抛 `ConfigurationError`（`settings.py` 的 `validate()`）。
 
-> **外部依赖（属外部依赖）**：换环境时 `RR_SFTP_HOST/PORT/USER/PASSWORD`、`RR_MYSQL_HOST/PORT/USER/PASSWORD/DB`、`RR_MODEL_NAME/BASE_URL/KEY` 及 `RR_REMOTE_INPUT_DIR` / `RR_REMOTE_OUTPUT_DIR` 需由部署方提供；获取渠道：<待填写>，责任人：<待填写>。`.env.example` 为同名占位模板，不提供真实取值。缺项时 `Settings.validate()` 抛 `ConfigurationError`，`main()` 返回退出码 2。
+**TPM 自适应限流**：`infra/rate_limiter.py` 维护一个 60 秒滑动窗口，有效额度 = `RR_MODEL_TPM_LIMIT × RR_MODEL_TPM_SAFETY_RATIO`（默认 100000 × 0.9 = 90000 tokens/分钟）。每次请求前按 `len(system + user) × RR_MODEL_TOKENS_PER_CHAR + RR_MODEL_RESERVE_OUTPUT_TOKENS` 预估并原子预约；窗口不足时只等到最早一批预约过期——短块零等待、长块自动多等。响应带 `usage` 时按真实 `total_tokens` 结算（高估退还、低估补记）；服务端仍返回 429 时按 `Retry-After` / 指数退避重试，并在窗口内插入惩罚事件。内网模型 tokenizer 未知，故用「字符比粗估 + 安全系数 + 实测校正」三重保险；若 429 仍频繁，调大 `RR_MODEL_TOKENS_PER_CHAR` 或调小 `RR_MODEL_TPM_SAFETY_RATIO`。窗口长度、输出预留、退避基数分别由 `RR_MODEL_TPM_WINDOW_SECONDS` / `RR_MODEL_RESERVE_OUTPUT_TOKENS` / `RR_MODEL_RETRY_429_BASE_SECONDS` 调整（默认 60s / 1024 / 2s）。
+
+> **外部依赖（属外部依赖）**：`Settings.validate()` 的 9 个必填键 `RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MYSQL_HOST` / `RR_MYSQL_USER` / `RR_MYSQL_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 需由部署方提供；获取渠道：<待填写>，责任人：<待填写>。`RR_SFTP_PORT` / `RR_MYSQL_PORT` / `RR_MYSQL_DB` 与 `RR_REMOTE_INPUT_DIR` / `RR_REMOTE_OUTPUT_DIR` 有默认值，换环境时按需覆盖。`.env.example` 为同名占位模板，不提供真实取值。缺项时 `Settings.validate()` 抛 `ConfigurationError`，`main()` 返回退出码 2。
 
 > **配置来源**：所有凭据只从 `RR_*` 环境变量读取，源码中不保留任何明文。`.env.example` 是同名占位模板，换环境时复制覆盖即可。`RR_MODEL_VERIFY_SSL=true` 可启用证书校验（内网自签场景默认关闭）。
 >
@@ -111,7 +120,7 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 | 含义 | 手机号 | 用户对话 | 客服对话 | 业务类型 | 日期 | 策略id |
 
 - 空值标记为 `\N`，读取时归一化为空串。
-- **只认这一种 6 列形态**：列数不是 6 时直接报错，避免把新增列错当成业务类型；不再兼容 4 列 / 8 列等历史形态。列名与列数由 `reject_reason/models.py` 的 `INPUT_COLUMNS` 唯一定义，列数校验与 `\N` 归一化集中在 `reject_reason/services/analyzer.py` 的 `normalize_input_row`：主流程用标准库 `csv` 逐行流式读取（`iter_input_batches`），不做 dtype 推断、不解释表头、空行自动跳过。
+- **只认这一种 6 列形态**：列数不是 6 时直接报错，避免把新增列错当成业务类型；不再兼容 4 列 / 8 列等历史形态。列名与列数由 `reject_reason/models.py` 的 `INPUT_COLUMNS` 唯一定义，列数校验与 `\N` 归一化集中在 `reject_reason/services/analyzer.py` 的 `normalize_input_row`：主流程用标准库 `csv` 逐行流式读取（`iter_input_records`），不做 dtype 推断、不解释表头、空行自动跳过。
 - 远端目录 `/ftpdata2/data_reverse/wangsi/app_file`。
 
 `io_samples/` 里样例的 10 条记录（截图为终端折行后的显示，长对话取可辨识片段，数字串个别位以原始输入文件为准）：
@@ -152,7 +161,7 @@ PY
 
 > **无表头契约**：输出样例与 `output/WA0233*.csv` 程序产物一致，均为制表符分隔、**无表头**的 8 列数据。写入侧用标准库 `csv.writer`，它本身没有 header 概念，第一行必然是记录；输出流只在真正要写第一行时才打开，不预创建空文件。按列名读取时必须显式 `header=None, names=AnalysisResult.COLUMNS`；若沿用默认 `header='infer'`，会把第一条记录误当成表头（10 行变 9 行、列名变成手机号）。输入侧的 `\N` 在读取时归一化为空串，因此程序产物首行的客服对话列是空串；输出样例沿用上游原始 `\N` 字面值，两者列顺序与字段透传规则一致，逐字以原始 WA0233 文件为准。
 
-> **空输入**：当日输入 0 条记录时不生成明细文件（也就不产生 0 字节占位文件）；阶段二 `BusinessSummarizer._read_details` 与 SFTP 回传都按「文件不存在」兜底。同日重跑会先清掉旧明细再流式写出，不会追加重复数据。
+> **空输入**：当日输入 0 条记录时不生成明细文件（也就不产生 0 字节占位文件）；阶段二 `BusinessSummarizer._read_details` 与 SFTP 回传都按「文件不存在」兜底。同日重跑按 `row_no` 排序一次性物化明细（先写 `.tmp` 再 `os.replace` 原子替换），不会追加重复数据。
 
 **汇总输出标准：`io_samples/WA023520261122042929.txt`（WA0235）**。它是阶段二对**单个业务类型**的汇总 TXT，文件名 `WA0235{YYYYMMDD}{HHMMSS}.txt`，后 6 位是写文件时的时分秒，与 `MIDDLE_{YYYYMMDDHHmmss}.ndjson` 同戳。整份文件是纯文本、无表头、**末尾无换行**，由 `BusinessSummarizer.run()` 分三段拼成：
 
@@ -198,12 +207,11 @@ PY
 | 同步 `paramiko` / `pymysql` 由 `asyncio.to_thread` 包裹 |
 | `ModelClient` 复用 `ClientSession`；MySQL 每次 `save()` 新建连接并关闭；超时/状态码统一处理 |
 | 模型调用统一经 `TPMLimiter`：滑动窗口预约 / usage 结算 / 429 退避，业务层无固定 sleep |
-| `RR_RATE_LIMIT_SECONDS` 与每块前 30 秒等待已移除；TPM 参数集中在 `ModelSettings` |
+| TPM 参数集中在 `ModelSettings` |
 | 阶段一用标准库 `csv` 流式读 + `csv.writer` 惰性写：不预创建空文件、无表头天然成立；`pandas` 只保留在阶段二统计与离线测试 |
 | `DialogueAnalyzer` / `BusinessSummarizer` 各司其职：流式分批用 `batched()`，序列分块仍用 `chunked()` |
 | `requirements.txt` / `pyproject.toml` / `.gitignore` / `.env.example` 齐备 |
 
-> **IO 选型说明**：阶段一原本用 `pd.read_csv(chunksize=...)` 分块，但这一环的实际动作是「逐行读 F0917 的 6 列裸 TSV → 构造不可变记录 → 按批调模型 → 逐行写 WA0233 的 8 列明细」，全是逐行 ETL，用不到 pandas 的列式向量化；`iterrows()` 反而是最慢的迭代方式，dtype 推断、NaN / BOM、空表 `to_csv(header=False)` 的语义、引号转义都变成隐式依赖。改用标准库 `csv.reader` + `batched()`（基于 `itertools.islice`）后，任意时刻只持有当前批次，列数校验与 `\N` 归一化收敛到 `normalize_input_row` 一处，输出侧 `csv.writer` 没有 header 概念，从根上消除了表头问题。本地 5 万行解析基准：原写法 10.00s / Python 层峰值 3.3 MB，流式写法 0.42s / 0.1 MB（仅衡量解析，端到端瓶颈仍在大模型；内存数字为 `tracemalloc` 统计的 Python 层分配）。汇总侧的 `value_counts` / 分组仍用 pandas，那才是它的主场；引入 Polars / Dask / PyArrow 属于过度工程，不新增依赖。
 
 ## 7. 边界处理
 
@@ -213,7 +221,7 @@ PY
 4. **空业务分支**：某业务当天 0 条时写「（当日无数据）」并跳过建议归纳，其余业务照常处理。
 5. **单业务入库失败**：单条入库异常记录日志后继续，其余业务不受影响。
 6. **失败不回传**：只有完整成功才回传，失败留在下一轮调度或人工介入。
-7. **限流失败兜底**：无 `usage` 字段或调用异常时保留原预估不退还；429 重试耗尽返回空串兜底，单条失败不影响整批。
+7. **限流失败兜底**：无 `usage` 字段或调用异常时保留原预估不退还；主流程用 `batch_checked` 判定单条失败，重试耗尽写入 `output/.state/FAILED_{YYYYMMDD}.jsonl` 并在时限内补跑，队列清空前不物化明细、不回传；兼容接口 `complete` / `batch` 仍返回空串兜底。
 
 > 运行约束：输入为空/缺失时每 10 分钟重试取数；当天成功后直接休眠到次日 19:00；业务类型与白名单取交集（交集为空时不生成汇总）；所有模型调用统一经 TPM 自适应限流器（按用量预约、按真实 usage 结算、429 退避），不再按块固定等待 30 秒。
 
@@ -231,7 +239,7 @@ python -m unittest discover -s tests -v
 
 ## 9. v0.3 优化（保留期 / 时限 / 失败补跑 / 动态分段）
 
-输入输出契约完全不变，链路仍是「SFTP 当日 F0917 → DialogueAnalyzer → BusinessSummarizer → WA0233 / WA0235 → 回传」。完整设计见 `OPTIMIZATION_NOTES.md`。
+链路：SFTP 当日 F0917 → DialogueAnalyzer → BusinessSummarizer → WA0233 / WA0235 → 回传。完整设计见 `OPTIMIZATION_NOTES.md`。
 
 | 优化点 | 做法 |
 | --- | --- |
@@ -258,7 +266,7 @@ python -m unittest discover -s tests -v
 ```bash
 python -m reject_reason --cleanup-only                              # 只跑一次清理
 RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only  # 先演练，不真删
-python -m unittest discover -s tests -v                           # 原有 47 项 + 优化项，全部离线
+python -m unittest discover -s tests -v                           # 全部离线
 ```
 
 > 安全提醒（沿用原有提示）：仓库自带 `.env` 含内网地址与明文凭据且未加入 `.gitignore`。若仓库要公开或共享给外部，请先删除该文件、把 `.env` 加回忽略规则，并轮换其中密钥。

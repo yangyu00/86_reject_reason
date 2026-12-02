@@ -1,10 +1,8 @@
 """OpenAI 兼容接口客户端：会话复用、TPM 自适应限流、统一重试、单条失败可判定。
 
-相比旧版的关键变化：
-- 429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规 统一走指数退避重试；
-- 新增 complete_checked / batch_checked，返回 ModelResult(ok, text, error)，
-  业务层能精确区分「哪一条真的失败」，而不是把空串当成功；
-- 旧 complete / batch 保持原签名与兜底语义，调用方无需改动。
+429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规统一走指数退避重试；
+complete_checked / batch_checked 返回 ModelResult(ok, text, error)，
+供业务层精确区分失败条目；complete / batch 返回空串兜底。
 """
 
 from __future__ import annotations
@@ -157,7 +155,7 @@ class ModelClient:
         return ModelResult(False, "", "重试耗尽")
 
     async def complete(self, prompt: Prompt, user_content: str) -> str:
-        """兼容旧接口：失败返回空串兜底，单条失败不炸整批。"""
+        """失败返回空串兜底，单条失败不炸整批。"""
         result = await self.complete_checked(prompt, user_content)
         return result.text if result.ok else ""
 
@@ -185,7 +183,7 @@ class ModelClient:
         return output
 
     async def batch(self, prompt: Prompt, user_contents: Sequence[str]) -> list[str]:
-        """兼容旧接口：各请求在 TPMLimiter 内排队预约，单条异常只影响该条。"""
+        """各请求在 TPMLimiter 内排队预约，单条异常只影响该条。"""
         results = await self.batch_checked(prompt, user_contents)
         return [result.text if result.ok else "" for result in results]
 

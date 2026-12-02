@@ -1,8 +1,6 @@
 """TPM 自适应限流器：滑动窗口预约 + 真实用量结算 + 429 惩罚。
 
-为什么不再「每块前 sleep 30 秒」：
-固定等待与实际 token 消耗完全脱钩——短块白等 30 秒，长块仍可能瞬时打满
-10 万 tokens/分钟额度触发 429。这里把限流下沉到每一次模型调用：
+每次模型调用按以下流程限流：
 
 1. 请求前按 (system + user) 字符数 × 字符/token 比 + 输出预留估算 token；
 2. 在 60 秒滑动窗口内**原子预约**额度（并发请求排队预约，不会一起冲过去）；
@@ -35,7 +33,7 @@ def estimate_tokens(
 ) -> int:
     """粗估单次请求 token 数。
 
-    内网模型 tokenizer 不公开，不引入 tiktoken：按字符数比例估算输入，
+    内网模型 tokenizer 不公开：按字符数比例估算输入，
     再加一段输出预留；真实用量回来后由 TPMLimiter.settle() 校正。
     """
     chars = len(system) + len(user_content)

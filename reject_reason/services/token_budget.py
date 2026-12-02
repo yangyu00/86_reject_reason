@@ -1,13 +1,12 @@
-"""按模型上下文窗口 / TPM 窗口动态装桶，替代「固定 100 条一段」。
+"""按模型上下文窗口 / TPM 窗口动态装桶。
 
 两类预算：
 1. request_budget：单次请求的输入预算（上下文窗口 - 输出预留 - system - 模板），
    用于「多条拼成一份提示词」的阶段二分段与归纳；
 2. batch_budget：一批并发请求的 TPM 窗口预算，用于阶段一分批。
 
-固定条数之所以是 100，本质是怕撑爆上下文；这里把约束写成 token 预算，
 按每条实际渲染长度贪心装桶，短文本自然多装、长文本自动少装。
-内网模型 tokenizer 不公开，沿用项目原有的「字符数 × 系数」粗估 + 安全系数。
+内网模型 tokenizer 不公开，按「字符数 × 系数」粗估 + 安全系数。
 """
 
 from __future__ import annotations
@@ -42,7 +41,7 @@ class TokenBudget:
     safety_ratio: float = 0.9
     reserve_output_tokens: int = 0
     tpm_ceiling: int = 0          # >0 时再按 TPM 窗口有效额度封顶
-    max_items: int = 0            # >0 时作为条数硬上限（兼容旧配置）
+    max_items: int = 0            # >0 时作为条数硬上限
 
     @property
     def usable(self) -> int:
