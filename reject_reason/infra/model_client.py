@@ -1,8 +1,7 @@
-"""OpenAI 兼容接口客户端：会话复用、TPM 自适应限流、统一重试、单条失败可判定。
+"""OpenAI 兼容接口客户端：会话复用、TPM 自适应限流、全局并发闸门、统一重试。
 
-429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规统一走指数退避重试；
-complete_checked / batch_checked 返回 ModelResult(ok, text, error)，
-供业务层精确区分失败条目；complete / batch 返回空串兜底。
+重构要点：新增 ``max_concurrency`` 信号量，让阶段一在 10 万条量级下也不会一次性
+创建海量并发请求；TPM 限流仍负责额度，信号量只负责同时在途数量。
 """
 
 from __future__ import annotations
@@ -36,8 +35,10 @@ class ModelResult:
 @dataclass
 class ModelClient:
     settings: ModelSettings
+    max_concurrency: int = 8
     limiter: TPMLimiter = field(init=False, repr=False)
     _session: aiohttp.ClientSession | None = field(default=None, init=False, repr=False)
+    _slots: asyncio.Semaphore | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.limiter = TPMLimiter(
@@ -52,9 +53,14 @@ class ModelClient:
     async def __aexit__(self, *exc_info) -> None:
         await self.close()
 
+    def _semaphore(self) -> asyncio.Semaphore:
+        # 延迟到事件循环内创建，避免跨 loop 绑定问题
+        if self._slots is None:
+            self._slots = asyncio.Semaphore(max(1, self.max_concurrency))
+        return self._slots
+
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            # verify_ssl=True → 使用默认校验；False → 兼容内网自签/HTTP 场景
             connector = aiohttp.TCPConnector(ssl=None if self.settings.verify_ssl else False)
             timeout = aiohttp.ClientTimeout(total=self.settings.timeout_seconds)
             self._session = aiohttp.ClientSession(connector=connector, timeout=timeout)
@@ -92,65 +98,67 @@ class ModelClient:
             "temperature": self.settings.temperature,
         }
 
-        for attempt in range(self.settings.max_retries + 1):
-            ticket = await self.limiter.acquire(estimated)
-            try:
-                session = self._get_session()
-                async with session.post(self.settings.base_url, json=payload, headers=headers) as response:
-                    if response.status == 429:
-                        if attempt >= self.settings.max_429_retries:
+        async with self._semaphore():
+            for attempt in range(self.settings.max_retries + 1):
+                ticket = await self.limiter.acquire(estimated)
+                try:
+                    session = self._get_session()
+                    async with session.post(
+                        self.settings.base_url, json=payload, headers=headers
+                    ) as response:
+                        if response.status == 429:
+                            if attempt >= self.settings.max_429_retries:
+                                await self.limiter.settle(ticket, 0)
+                                logger.warning("[%s] 429 重试耗尽，判定为失败", prompt.name)
+                                return ModelResult(False, "", "429 重试耗尽")
+                            retry_after = response.headers.get("Retry-After")
+                            if retry_after and retry_after.strip().isdigit():
+                                delay = float(retry_after)
+                            else:
+                                delay = self.settings.retry_429_base_seconds * (2 ** attempt)
+                            logger.warning(
+                                "[%s] 429 触发（第 %d/%d 次），%.1fs 后重试",
+                                prompt.name, attempt + 1, self.settings.max_429_retries + 1, delay,
+                            )
                             await self.limiter.settle(ticket, 0)
-                            logger.warning("[%s] 429 重试耗尽，判定为失败", prompt.name)
-                            return ModelResult(False, "", "429 重试耗尽")
-                        retry_after = response.headers.get("Retry-After")
-                        if retry_after and retry_after.strip().isdigit():
-                            delay = float(retry_after)
-                        else:
-                            delay = self.settings.retry_429_base_seconds * (2 ** attempt)
-                        logger.warning(
-                            "[%s] 429 触发（第 %d/%d 次），%.1fs 后重试",
-                            prompt.name, attempt + 1, self.settings.max_429_retries + 1, delay,
-                        )
-                        await self.limiter.settle(ticket, 0)  # 被拒请求未真正计费
-                        await self.limiter.penalize(estimated)  # 估算偏乐观，加一道缓冲
-                        await asyncio.sleep(min(delay, 300.0))
-                        continue
-                    if response.status >= 500:
-                        raise RetryableModelError(f"服务端返回 {response.status}")
-                    response.raise_for_status()
-                    data = await response.json()
-                content = data["choices"][0]["message"]["content"] or ""
-                if not content.strip():
-                    raise RetryableModelError("模型返回空内容")
-                if validate is not None and not validate(content):
-                    raise RetryableModelError("模型返回内容不符合格式约定")
-                total = _total_tokens(data.get("usage"))
-                if total is not None:
-                    await self.limiter.settle(ticket, total)
-                logger.debug("[%s] 模型返回: %s", prompt.name, content)
-                return ModelResult(True, content)
-            except (
-                asyncio.TimeoutError,
-                aiohttp.ClientError,
-                KeyError,
-                IndexError,
-                TypeError,
-                RetryableModelError,
-            ) as exc:
-                # 拿不到 usage / 网络异常时保留原预约（保守），避免低估额度
-                if attempt >= self.settings.max_retries:
-                    logger.warning("[%s] 模型调用重试耗尽，判定为失败: %s", prompt.name, exc)
-                    return ModelResult(False, "", str(exc))
-                delay = min(
-                    self.settings.retry_base_seconds * (2 ** attempt),
-                    self.settings.retry_max_seconds,
-                )
-                delay += random.uniform(0, self.settings.retry_jitter_seconds)
-                logger.warning(
-                    "[%s] 模型调用失败（第 %d/%d 次），%.2fs 后重试: %s",
-                    prompt.name, attempt + 1, self.settings.max_retries + 1, delay, exc,
-                )
-                await asyncio.sleep(delay)
+                            await self.limiter.penalize(estimated)
+                            await asyncio.sleep(min(delay, 300.0))
+                            continue
+                        if response.status >= 500:
+                            raise RetryableModelError(f"服务端返回 {response.status}")
+                        response.raise_for_status()
+                        data = await response.json()
+                    content = data["choices"][0]["message"]["content"] or ""
+                    if not content.strip():
+                        raise RetryableModelError("模型返回空内容")
+                    if validate is not None and not validate(content):
+                        raise RetryableModelError("模型返回内容不符合格式约定")
+                    total = _total_tokens(data.get("usage"))
+                    if total is not None:
+                        await self.limiter.settle(ticket, total)
+                    logger.debug("[%s] 模型返回: %s", prompt.name, content)
+                    return ModelResult(True, content)
+                except (
+                    asyncio.TimeoutError,
+                    aiohttp.ClientError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                    RetryableModelError,
+                ) as exc:
+                    if attempt >= self.settings.max_retries:
+                        logger.warning("[%s] 模型调用重试耗尽，判定为失败: %s", prompt.name, exc)
+                        return ModelResult(False, "", str(exc))
+                    delay = min(
+                        self.settings.retry_base_seconds * (2 ** attempt),
+                        self.settings.retry_max_seconds,
+                    )
+                    delay += random.uniform(0, self.settings.retry_jitter_seconds)
+                    logger.warning(
+                        "[%s] 模型调用失败（第 %d/%d 次），%.2fs 后重试: %s",
+                        prompt.name, attempt + 1, self.settings.max_retries + 1, delay, exc,
+                    )
+                    await asyncio.sleep(delay)
 
         return ModelResult(False, "", "重试耗尽")
 
@@ -166,7 +174,7 @@ class ModelClient:
         *,
         validate: Callable[[str], bool] | None = None,
     ) -> list[ModelResult]:
-        """并发调用；逐条返回成功/失败，供失败队列精确落盘。"""
+        """并发调用；逐条返回成功/失败，供 checkpoint 精确落盘。"""
         if not user_contents:
             return []
         results = await asyncio.gather(

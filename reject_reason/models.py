@@ -12,7 +12,6 @@ INPUT_COLUMNS: tuple = (
     "手机号", "用户对话", "客服对话", "业务类型", "日期", "策略id",
 )
 
-# 输入中的空值标记，读取时统一归一化为空串
 NULL_TOKENS: tuple = ("\\N", "NULL", "null")
 
 
@@ -73,13 +72,18 @@ class SummaryRecord:
 
 
 @dataclass(frozen=True)
-class AnalyzerOutcome:
+class Stage1Outcome:
+    """阶段一结果；``partial=True`` 表示按硬截止/失败做了部分交付。"""
+
     csv_path: Path
+    total_rows: int
+    processed_rows: int
+    unprocessed_rows: int
+    partial: bool
+    deadline_hit: bool
+    duration_seconds: float
+    retry_rounds: int
     business_types: frozenset
-    failed_count: int = 0
-    retried_count: int = 0
-    duration_seconds: float = 0.0
-    incomplete: bool = False
 
 
 @dataclass(frozen=True)

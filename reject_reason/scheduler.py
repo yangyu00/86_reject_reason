@@ -1,4 +1,7 @@
-"""每日调度：到点取数（失败重试）→ 跑一次流程 → 保留期清理 → 休眠到次日触发点。"""
+"""每日调度：到点取数（失败重试）→ 跑一次流程 → 保留期清理 → 休眠到次日触发点。
+
+阶段一部分交付（20 小时硬截止）视为当日已完成，只打 WARNING，不再反复重试当天。
+"""
 
 from __future__ import annotations
 
@@ -59,14 +62,16 @@ class DailyScheduler:
         try:
             while not await asyncio.to_thread(self.pipeline.prepare_input, date_str):
                 logger.warning(
-                    "[%s] 输入未就绪，%.0f 秒后重试",
-                    date_str,
-                    self.settings.retry_interval_seconds,
+                    "[%s] 远端当日待处理文件未就绪，%.0f 秒后重试",
+                    date_str, self.settings.retry_interval_seconds,
                 )
                 await asyncio.sleep(self.settings.retry_interval_seconds)
             try:
                 result = await self.pipeline.run(date_str)
-                logger.info("[%s] 当日任务完成: %s", date_str, result)
+                if result.metrics.get("partial"):
+                    logger.warning("[%s] 当日按部分明细完成，详见指标: %s", date_str, result.metrics)
+                else:
+                    logger.info("[%s] 当日任务完成: %s", date_str, result.metrics)
             except Exception:
                 logger.exception("[%s] 当日任务失败，等待下一轮调度", date_str)
         finally:

@@ -4,12 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reject-reason"
-version = "0.2.0"
+version = "0.4.0"
 description = "客服外呼「客户拒绝原因」每日分析与优化建议服务"
 requires-python = ">=3.9"
 dependencies = [
     "aiohttp>=3.8",
-    "pandas>=1.5",
     "paramiko>=2.12",
     "PyMySQL>=1.0",
 ]

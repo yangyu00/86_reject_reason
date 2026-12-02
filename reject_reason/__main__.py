@@ -28,7 +28,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--once",
         metavar="YYYYMMDD000000",
-        help="立即跑一次分析（输入文件需已备在本地），不进入每日调度",
+        help="立即跑一次分析（输入需已在 inbox/，或由 SFTP 自动拉取）",
     )
     parser.add_argument(
         "--cleanup-only",
@@ -37,20 +37,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--log-level", default="INFO", help="日志级别，默认 INFO")
     parser.add_argument(
-        "--env-file",
-        default=None,
-        metavar="PATH",
+        "--env-file", default=None, metavar="PATH",
         help="指定 .env 路径（默认读项目根目录的 .env）",
     )
     parser.add_argument(
-        "--no-env-file",
-        action="store_true",
+        "--no-env-file", action="store_true",
         help="完全忽略 .env，只使用进程环境变量",
     )
     return parser.parse_args(argv)
 
 
-def build_pipeline(settings: Settings, client: ModelClient, sftp: SftpGateway | None = None) -> Pipeline:
+def build_pipeline(
+    settings: Settings, client: ModelClient, sftp: SftpGateway | None = None
+) -> Pipeline:
     return Pipeline(
         settings=settings,
         client=client,
@@ -68,16 +67,15 @@ async def run(settings: Settings, once: str | None, cleanup_only: bool = False) 
         await asyncio.to_thread(cleanup.cleanup)
         return
 
-    async with ModelClient(settings.model) as client:
+    async with ModelClient(settings.model, max_concurrency=settings.max_concurrency) as client:
         pipeline = build_pipeline(settings, client, sftp)
         if once:
             try:
                 result = await pipeline.run(once)
-                logger.info("单次任务完成: %s", result)
+                logger.info("单次任务完成: %s", result.metrics)
             finally:
                 await asyncio.to_thread(cleanup.cleanup)
         else:
-            # 常驻启动先清一次，之后由 DailyScheduler 每轮结束再清
             await asyncio.to_thread(cleanup.cleanup)
             await DailyScheduler(settings, pipeline).run()
 
