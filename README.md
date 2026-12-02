@@ -239,7 +239,7 @@ python -m unittest discover -s tests -v
 
 ## 9. v0.3 优化（保留期 / 时限 / 失败补跑 / 动态分段）
 
-链路：SFTP 当日 F0917 → DialogueAnalyzer → BusinessSummarizer → WA0233 / WA0235 → 回传。完整设计见 `OPTIMIZATION_NOTES.md`。
+链路：SFTP 当日 F0917 → DialogueAnalyzer → BusinessSummarizer → WA0233 / WA0235 → 回传。
 
 | 优化点 | 做法 |
 | --- | --- |
@@ -248,6 +248,28 @@ python -m unittest discover -s tests -v
 | 模型失败重试与补跑 | 429 / 5xx / 超时 / 空返回 / JSON 不合规统一指数退避重试；重试耗尽写 `output/.state/FAILED_{YYYYMMDD}.jsonl`，在时限内按退避间隔**不断补跑直到文件清空**；进度文件保存已成功行，跨轮次只重跑失败行；队列非空绝不回传 |
 | 动态分段汇总 | 不再固定 100 条：按 `(上下文窗口 - 输出预留 - system - 模板) × 安全系数` 与 TPM 窗口额度算 token 预算，按每条实际长度贪心装桶；阶段一分批、阶段二分段、分层归纳全部动态化。旧分块尺寸保留为条数硬上限，默认 `0`（不限） |
 | 顺带加固 | SFTP 取数落 `.part`、回传先 `.tmp` 再 `rename`（原子、可覆盖）；`Pipeline` 双保险「不完整不回传」；`PipelineResult.metrics` 带明细行数/汇总份数/补跑轮数/耗时；`--cleanup-only` 与 `strict=False` 配置校验 |
+
+**实现精度（按代码事实，供从 0 重建时照写）**：
+
+**① 保留期清理（`reject_reason/infra/retention.py`）**：`RetentionPolicy` 在常驻启动、每日任务结束（无论成功失败，由 `DailyScheduler._process_date()` 的 `finally` 触发）、`--once` 结束、`--cleanup-only` 时各执行一次。清理对象按命名契约分区域：
+
+| 区域 | 清理对象 |
+| --- | --- |
+| `avl_origin/` | `F09174{YYYYMMDDHHMMSS}.csv` |
+| `output/` | `WA0233*.csv` / `WA0235*.txt` / `MIDDLE_*.ndjson` |
+| `output/.state/` | `FAILED_*.jsonl` / `WA0233_*.ndjson`（续跑状态） |
+| SFTP 输入目录 | 同 F0917 命名契约 |
+| SFTP 回传目录 | 同 WA0233 / WA0235 命名契约 |
+
+安全边界：`file_date()` 只用文件名中的 8 位日期解析（`_INPUT_RE` / `_OUTPUT_RE` / `_STATE_RE`），解析不出日期的文件、目录、`.tmp` / `.part` 临时文件一律跳过；只删早于 `今天 - RR_RETENTION_DAYS` 的文件，当天与未来不删；不递归、不删目录本身；`RR_RETENTION_DRY_RUN=true` 只打日志，`RR_REMOTE_RETENTION_ENABLED=false` 单独关掉远端 `prune_remote()`；清理异常只记日志，不影响主流程。
+
+**② 硬时限（`services/analyzer.py` 的 `Deadline`）**：`Deadline(time.monotonic())` 按 `RR_MAX_FILE_PROCESS_SECONDS` 计时，主流程每批前后调用 `ensure()`；模型批量调用由 `asyncio.wait_for(..., timeout=剩余时间)` 包裹，超时转 `ProcessingDeadlineExceeded`；超时时进度文件与失败文件均保留，下一轮调度续跑。
+
+**③ 模型失败判定契约（`infra/model_client.py`）**：`complete_checked` / `batch_checked` 返回 `ModelResult(ok, text, error)`；429 / 5xx / 超时 / 连接错误 / 空内容 / JSON 不合规统一按 `RR_MODEL_RETRY_BASE_SECONDS × 2^attempt` 退避（封顶 `RR_MODEL_RETRY_MAX_SECONDS`，叠加 `RR_MODEL_RETRY_JITTER_SECONDS` 抖动）；429 另按 `Retry-After` 或 `RR_MODEL_RETRY_429_BASE_SECONDS × 2^attempt` 退避、受 `RR_MODEL_MAX_429_RETRIES` 限制。`complete` / `batch` 返回空串兜底（见第 7 节第 7 条）。
+
+**④ 失败补跑状态机（`services/analyzer.py` + `failure_queue.py` + `progress.py`）**：每条记录带 `row_no`，两阶段 `STAGE_REASON` / `STAGE_RETARGET` 任一阶段失败且重试耗尽后写入 `output/.state/FAILED_{YYYYMMDD}.jsonl`；成功行写入 `output/.state/WA0233_{YYYYMMDD}.ndjson` 进度文件。失败文件非空且未超时时，按 `RR_FAILURE_RETRY_INTERVAL_SECONDS` 起、每轮翻倍至 `RR_FAILURE_RETRY_MAX_INTERVAL_SECONDS` 封顶不断补跑；补跑只重跑失败项，按 `stage` 从失败那一步继续，成功即从失败文件移除；跨轮次读进度文件跳过已完成行。失败文件清空后按第 5 节「空输入」条所述的 `row_no` 排序原子物化明细；队列非空绝不回传。
+
+**⑤ 动态预算与加固精度**：`services/token_budget.py` 的 `request_budget()` 算单次请求输入预算，`batch_budget()` 以 TPM 窗口有效额度为窗口；`pack_by_budget()` 顺序不变、惰性消费，单条超预算先按字符比例截断并告警、仍超则单独成桶，`max_items` 为条数硬上限。阶段一分批按 TPM 窗口预算攒批并单条按上下文预算截断提示词（不影响输出原文），阶段二分段建议按上下文预算拼段，分层归纳按上下文预算合并。SFTP 取数先落 `.part` 再 `os.replace`，并二次校验 `st_size > 0`；回传先传 `.tmp`、先 `remove` 远端旧文件再 `rename`，允许覆盖同日重跑产物。`Pipeline` 检查 `incomplete / failed_count` 抛 `IncompleteProcessing`；`PipelineResult.metrics` 的键为 `detail_rows` / `summary_files` / `analyzer_retry_rounds` / `analyzer_duration_seconds`；`--cleanup-only` 用 `Settings.validate(strict=False)`，不要求模型/数据库凭据。
 
 新增配置（全部有默认值，完整列表见 `.env.example`）：
 
