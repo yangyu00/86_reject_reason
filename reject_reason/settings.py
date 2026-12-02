@@ -1,7 +1,6 @@
 """集中配置：运行参数、文件路径工厂与外部连接信息。
 
-重构要点：
-- 输入目录由 ``avl_origin/`` 改为语义清晰的 ``inbox/``；**输出仍固定在 ``output/``**；
+- 输入目录为 ``inbox/``，输出固定在 ``output/``；
 - 阶段一硬截止按「小时」配置（默认 20 小时），另留秒级覆盖项便于演练与测试；
 - 所有凭据只从 ``RR_*`` 环境变量读取，源码不保留明文。
 """
@@ -110,7 +109,7 @@ class Settings:
     input_suffix: str = "csv"                 # 后缀 .csv，内容是 \t 分隔无表头 TSV
 
     local_input_dir: Path = PROJECT_ROOT / "inbox"
-    local_output_dir: Path = PROJECT_ROOT / "output"   # 唯一不动的约定：输出放 output
+    local_output_dir: Path = PROJECT_ROOT / "output"
     remote_input_dir: str = "/ftpdata2/data_reverse/wangsi/app_file"
     remote_output_dir: str = "/bassgpfs2/data_reverse/wangsi"
 

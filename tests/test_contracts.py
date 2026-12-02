@@ -1,4 +1,4 @@
-"""数据契约 / io_samples 三份样例 / 纯函数回归（离线，标准库实现，不再依赖 pandas）。"""
+"""数据契约 / io_samples 三份样例 / 纯函数回归（离线，标准库实现）。"""
 
 from __future__ import annotations
 

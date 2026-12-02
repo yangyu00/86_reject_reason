@@ -4,27 +4,25 @@
 
 一句话链路：**SFTP 当天唯一 F0917 文件 → 逐条大模型识别 → WA0233 并立即回传 → 按业务统计占比 + LLM 优化建议 → 每业务一份 WA0235 → 入库 + 回传**。
 
-**输出文件仍固定放在 `output/`，这一点没有改动。**
-
 ---
 
-## 1. 这次重构解决了什么
+## 1. 当前实现要点
 
-| 问题 | 旧实现 | 现在 |
-| --- | --- | --- |
-| 10 万条跑不完 | 超时抛 `ProcessingDeadlineExceeded`，**不汇总、不回传**，等下轮续跑 | **20 小时硬截止**：终止阶段一，用已处理部分生成 WA0233 → 立即回传 → **无条件进入阶段二** |
-| 单条处理成本 | 每条调**两次**模型（自由文本原因 + 标签重定位） | **一次调用**直接出 `label_idx` + 分析过程，标签对齐为本地纯函数，吞吐翻倍、TPM 减半 |
-| 10 万条内存 | 全量结果字典常驻内存后排序物化 | SQLite checkpoint 边处理边落盘，`ORDER BY row_no` 流式物化，内存恒定 |
-| 中间文件 | `MIDDLE_*.ndjson` 落盘再读回 | 完全去掉，分段建议与分层归纳都在内存完成 |
-| 目录命名 | `avl_origin/` | `inbox/`（更贴切）；`output/` 保持 |
-| 阶段二统计 | pandas 全表读入 | 标准库 `csv` + `Counter` 流式统计，**去掉 pandas 依赖** |
-| 多业务文件名 | `await asyncio.sleep(1)` 错开秒戳，仍可能覆盖 | 一次分配互不冲突的秒戳，零等待、零覆盖 |
-| 回传 | 全流程最后统一传一次 |拆成两次：WA0233 阶段一结束即传；WA0235 阶段二结束再传，失败还会补传 |
-| 远端取数 | 硬编码 `F09174{YYYYMMDD000000}.csv` | 按「当天日期 + 命名契约」发现**当天唯一**待处理文件，精确名优先 |
-| 并发 | 一批可能起大量协程 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流 |
-| 凭据 | 仓库自带含明文口令的 `.env` 且未忽略 | **不再随附 `.env`**，`.gitignore` 已忽略 |
+| 项目 | 当前实现 |
+| --- | --- |
+| 10 万条跑不完 | **20 小时硬截止**：终止阶段一，用已处理部分生成 WA0233 → 立即回传 → **无条件进入阶段二** |
+| 单条处理成本 | **一次调用**直接出 `label_idx` + 分析过程，标签对齐为本地纯函数 |
+| 10 万条内存 | SQLite checkpoint 边处理边落盘，`ORDER BY row_no` 流式物化，内存恒定 |
+| 中间文件 | 分段建议与分层归纳都在内存完成 |
+| 目录命名 | `inbox/`；`output/` |
+| 阶段二统计 | 标准库 `csv` + `Counter` 流式统计 |
+| 多业务文件名 | 一次分配互不冲突的秒戳，零覆盖 |
+| 回传 | 拆成两次：WA0233 阶段一结束即传；WA0235 阶段二结束再传，失败还会补传 |
+| 远端取数 | 按「当天日期 + 命名契约」发现**当天唯一**待处理文件，精确名优先 |
+| 并发 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流 |
+| 凭据 | `.gitignore` 已忽略 `.env` |
 
-旧版 `progress.ndjson` / `FAILED_*.jsonl` 双文件状态机也被单一 `output/.state/stage1_YYYYMMDD.db` 取代：已完成行持久化，同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。
+阶段一状态由单一 `output/.state/stage1_YYYYMMDD.db` 持久化：已完成行同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。
 
 ---
 
@@ -32,16 +30,16 @@
 
 ```
 .
-├── pyproject.toml / requirements.txt     # aiohttp / paramiko / PyMySQL（无 pandas）
+├── pyproject.toml / requirements.txt     # aiohttp / paramiko / PyMySQL
 ├── .env.example                          # 全部可覆盖项占位模板
 ├── .gitignore                            # 忽略 .env、inbox、output
 ├── README.md
-├── io_samples/                           # 输入 / 输出对照样例（原样保留）
+├── io_samples/                           # 输入 / 输出对照样例
 │   ├── F0917420261201000000.csv          # 上游：\t 分隔 6 列无表头 TSV
 │   ├── WA023320261201000000.csv          # 明细：\t 分隔 8 列无表头
 │   └── WA023520261122042929.txt          # 汇总：占比分布 + 分隔线 + 优化建议
 ├── inbox/                                # SFTP 拉回的当天输入（运行期生成）
-├── output/                               # 唯一输出目录（未改动）
+├── output/                               # 唯一输出目录
 │   ├── WA0233{YYYYMMDD000000}.csv
 │   ├── WA0235{YYYYMMDDHHMMSS}.txt       # 每个业务类型一份
 │   └── .state/stage1_{YYYYMMDD}.db      # 阶段一 checkpoint
@@ -101,7 +99,7 @@
 - 截止只约束**阶段一单条处理**，阶段二照常执行——这正是「终止后进入下一阶段」；
 - 到点后**不再重试、不再等待**，`asyncio.wait_for` 会把在途单条调用按剩余时间截断；
 - 部分交付时 WA0233 只含已处理行，保持输入相对顺序（行号不连续是预期行为）；
-- `Stage1Outcome` / `PipelineResult.metrics` 明确给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit`；调度层只打 WARNING，不反复重试当天；
+- `Stage1Outcome` 给出 `csv_path / total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / duration_seconds / retry_rounds / business_types`；`PipelineResult.metrics` 给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / stage1_duration_seconds / stage1_retry_rounds / summary_files / detail_uploaded / summary_uploaded`；调度层只打 WARNING，不反复重试当天；
 - 配置：`RR_STAGE1_DEADLINE_HOURS=20`（默认 20 小时），`RR_STAGE1_DEADLINE_SECONDS>0` 可覆盖小时数用于压测/演练。
 
 ---
@@ -116,7 +114,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 含义 | 手机号 | 用户对话 | 客服对话 | 业务类型 | 日期 | 策略id |
 
-空值 `\N` 归一化为 `""`；列数不是 6 直接报错。列名唯一定义在 `models.INPUT_COLUMNS`。
+空值 `\N`、`NULL`、`null` 归一化为 `""`（`models.NULL_TOKENS`）；列数不是 6 直接报错。列名唯一定义在 `models.INPUT_COLUMNS`。
 
 ### 明细 WA0233（`output/WA0233{YYYYMMDD000000}.csv`）
 
@@ -147,9 +145,12 @@ RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # �
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
-`.env` 由标准库加载，进程里已有的同名环境变量优先；缺 9 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行。
+另有参数：`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
+
+`.env` 由标准库加载，进程里已有的同名环境变量优先；非 `--cleanup-only` 模式下缺 9 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
 > 运行约束：Python >= 3.9，单进程 asyncio；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
+> 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次，随后休眠到次日触发点。
 
 ---
 
@@ -169,6 +170,8 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 保留期 | `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` |
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
+
+> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MYSQL_HOST` / `RR_MYSQL_USER` / `RR_MYSQL_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 9 项，`.env.example` 中仅给出占位值。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：非 `--cleanup-only` 模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2。
 
 ---
 
@@ -193,9 +196,6 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 10. 从旧版迁移提示
+## 10. 兼容性说明
 
-- `avl_origin/` → `inbox/`；旧 `output/.state/WA0233_*.ndjson`、`FAILED_*.jsonl`、`MIDDLE_*.ndjson` 不再产生，可直接删除；
-- 旧 `RR_MAX_FILE_PROCESS_SECONDS` 语义（超时即失败不回传）已废弃，改用 `RR_STAGE1_DEADLINE_HOURS`；
-- 旧仓库自带的 `.env` 含明文内网凭据且未忽略，新版不再随附，请确认轮换过的密钥只存在部署环境；
-- 阶段一模型提示词改为直接返回 `label_idx`，若模型暂时仍返回旧格式 `reject_reason` 自由文本，本地 `align_label()` 会兜底对齐到 28 类标准标签，无需改模型服务。
+- 阶段一模型提示词要求直接返回 `label_idx`；若模型返回 `reject_reason` 自由文本，本地 `align_label()` 会兜底对齐到 28 类标准标签，无需改模型服务。

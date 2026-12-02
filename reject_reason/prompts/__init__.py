@@ -1,6 +1,6 @@
 """提示词层：纯数据，显式导出。
 
-不再导出 ``LABEL_RETARGET_PROMPT``：标签对齐已下沉为本地纯函数 ``align_label``。
+标签对齐由本地纯函数 ``align_label`` 完成。
 """
 
 from .base import Prompt
