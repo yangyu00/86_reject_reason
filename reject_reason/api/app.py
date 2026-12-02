@@ -3,8 +3,7 @@
 - ``POST /api/rejectReasonEchoAll``：查某日全部业务的总体占比 + 各业务优化建议；
 - ``POST /api/rejectReasonEchoOne``：查某日单个业务的占比表格 + 该业务优化建议。
 
-请求体模型必须定义在模块顶层：置于 ``create_app`` 内部时，FastAPI 在
-``from __future__ import annotations`` 下无法解析该局部类，会把 args 当作 query 参数返回 422。
+请求体模型必须定义在模块顶层。
 """
 
 from __future__ import annotations

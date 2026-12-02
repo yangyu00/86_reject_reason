@@ -4,7 +4,7 @@
 
 一句话链路：**SFTP 当天唯一 F0917 文件 → 逐条大模型识别 → WA0233 并立即回传 → 按业务统计占比 + LLM 优化建议 → 每业务一份 WA0235 → 入库 + 回传**。
 
-读侧闭环：原本独立的两个查询接口 `rejectReasonEchoAll` / `rejectReasonEchoOne` 已融入本项目（见第 11 节）。换成本地 SQLite 之后库是一个**文件**、不提供网络端点，外部服务无法再远程连接它——把查询侧搬进同一个代码库、指向同一份 `results.db`，是让这项业务继续存活的必然路径。
+读侧闭环：两个查询接口 `rejectReasonEchoAll` / `rejectReasonEchoOne` 由本项目提供（见第 11 节），与写侧共用同一份 `output/results.db`。
 
 ---
 
@@ -61,7 +61,7 @@
 │   ├── services/
 │   │   ├── checkpoint.py                 # SQLite 状态
 │   │   ├── analyzer.py                   # 阶段一（单次调用 + 20h 硬截止）
-│   │   ├── summarizer.py                 # 阶段二（无 MIDDLE / 无 pandas）
+│   │   ├── summarizer.py                 # 阶段二（占比统计 + 建议归纳）
 │   │   ├── pipeline.py                   # 两次回传编排
 │   │   └── token_budget.py               # token 预算装桶
 │   └── utils/text.py                     # JSON 容错 / 脱敏 / 分块
@@ -86,7 +86,7 @@
 阶段一开始，StageDeadline(20h) 启动
    │
    ├─ 逐批从输入流取行（惰性，不预读全量）
-   ├─ 每条：wait_for(单次模型调用, timeout=剩余时间)
+   ├─ 每条：wait_for(单次模型调用, timeout=min(剩余时间, RR_MODEL_TIMEOUT_SECONDS+5))
    ├─ 成功 → checkpoint.mark_done(row_no)     ← 边跑边落盘
    ├─ 失败 → checkpoint.mark_failed(row_no)
    └─ 每批前后检查 deadline.expired()
@@ -107,7 +107,7 @@
 要点：
 
 - 截止只约束**阶段一单条处理**，阶段二照常执行——这正是「终止后进入下一阶段」；
-- 到点后**不再重试、不再等待**，`asyncio.wait_for` 会把在途单条调用按剩余时间截断；
+- 到点后**不再重试、不再等待**，`asyncio.wait_for` 的超时取「剩余时间」与 `RR_MODEL_TIMEOUT_SECONDS + 5` 的较小值，在途单条调用按该超时截断；
 - 部分交付时 WA0233 只含已处理行，保持输入相对顺序（行号不连续是预期行为）；
 - `Stage1Outcome` 给出 `csv_path / total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / duration_seconds / retry_rounds / business_types`；`PipelineResult.metrics` 给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / stage1_duration_seconds / stage1_retry_rounds / summary_files / detail_uploaded / summary_uploaded`；调度层只打 WARNING，不反复重试当天；
 - 配置：`RR_STAGE1_DEADLINE_HOURS=20`（默认 20 小时），`RR_STAGE1_DEADLINE_SECONDS>0` 可覆盖小时数用于压测/演练。
@@ -140,6 +140,77 @@
 
 落盘内容 = `f"{日期}\t{业务类型}\t{body}"`；入库本地 SQLite 的 `ABtext.text` 存的是 `body`（不含前缀），`number` 为该业务当日明细条数。业务类型取「当日实际明细 ∩ 白名单」，没有明细的业务不生成汇总。`io_samples/` 三份样例与程序产物同源，`tests/` 会逐段核验格式。
 
+### 常量与表结构全文（L1 复刻用）
+
+以下取值全部来自 `prompts/labels.py`、`settings.py`、`services/checkpoint.py`、`infra/sqlite_repository.py`、`infra/retention.py`、`infra/sftp_client.py`，照此写出即可与 `tests/` 的逐段核验对齐。
+
+**28 类标准拒绝原因标签（`LABELS`，序号即 `label_idx`，从 1 起）**
+
+1. 短秒挂机
+2. 表示流量够用
+3. 表示价格太贵不划算/不合适
+4. 表示号码/流量很少使用
+5. 表示还想要用以前业务/当前业务
+6. 表示客户存在多个号卡
+7. 表示改套餐/取消业务意向
+8. 表示再考虑一下或有需要(以后/到期)再说
+9. 表示对来电反感不耐烦
+10. 表示家里单位有网/疑似有网
+11. 表示手机/宽带老人再用
+12. 表示听不清
+13. 表示当前有事情在忙
+14. 表示存在转网/换卡销号倾向
+15. 表示去线下营业厅咨询
+16. 表示不信任
+17. 表示听不懂
+18. 表示对宽带/网速不满
+19. 表示偏好不限量
+20. 表示已经改了套餐/业务
+21. 表示非机主再用/单位卡
+22. 表示该卡是校园卡或客户为校园客户
+23. 表示在外地
+24. 表示当前已有副卡
+25. 表示只考虑多一些通话时长
+26. 表示不需要副卡
+27. 表示不需要定向流量/偏好通用流量/副卡流量
+28. 表示新换机
+
+`DEFAULT_REASON = LABELS[0]`（短秒挂机）；`LABELS_TEXT` 为 `f"{index + 1}. {label}"` 逐行拼接，作为阶段一提示词的标签清单注入。
+
+**默认业务白名单（`DEFAULT_BUSINESS_TYPES`，9 类）**：`升档融权益` / `流量包` / `中高端风险修复` / `套餐升档` / `模组升档` / `宽带新装` / `修复` / `宽带提速` / `FTTR`。`RR_BUSINESS_TYPES` 留空时取该集合，非空时按逗号切分并 `strip()` 后覆盖。
+
+**空值记号（`NULL_TOKENS`）**：`\N` / `NULL` / `null`。
+
+**阶段一 checkpoint 表 `stage1_rows`**（`output/.state/stage1_YYYYMMDD.db`）
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| row_no | INTEGER | PRIMARY KEY |
+| status | TEXT | NOT NULL（`done` / `failed`） |
+| payload | TEXT | NOT NULL DEFAULT ''（8 列 JSON 数组） |
+| attempts | INTEGER | NOT NULL DEFAULT 0 |
+| error | TEXT | NOT NULL DEFAULT '' |
+
+物化按 `SELECT row_no, payload FROM stage1_rows WHERE status='done' ORDER BY row_no` 流式输出。
+
+**汇总库表 `ABtext`**（默认 `output/results.db`，标准库 sqlite3）
+
+| 列 | 类型 | 约束 |
+| --- | --- | --- |
+| id | INTEGER | PRIMARY KEY AUTOINCREMENT |
+| date | TEXT | NOT NULL（8 位 `YYYYMMDD`） |
+| type | TEXT | NOT NULL |
+| number | INTEGER | NOT NULL |
+| text | TEXT | NOT NULL（存 `body`，不含 `日期\t业务类型\t` 前缀） |
+
+索引 `idx_abtext_date_type ON "ABtext" ("date", "type")`；写入列序 `(date, type, number, text)`；连接开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=30000`。
+
+**文件名正则**
+
+- 输入发现：`^F09174(\d{8})(\d{6})\.csv$`；输入清理：`^F09174(\d{8})\d{6}\.csv$`
+- 输出清理：`^(?:WA0233|WA0235)(\d{8})\d{6}\.(?:csv|txt)$`
+- checkpoint 清理：`^stage1_(\d{8})\.db$`
+
 ---
 
 ## 6. 快速开始
@@ -159,7 +230,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 另有参数：`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
 
-`.env` 由标准库加载，进程里已有的同名环境变量优先；非 `--cleanup-only` 模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
+`.env` 由标准库加载，进程里已有的同名环境变量优先；`--once` 与每日调度模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--serve` 只校验 3 项 `RR_MODEL_*`；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
 > 运行约束：Python >= 3.9，单进程 asyncio；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
 > 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次，随后休眠到次日触发点。
@@ -184,7 +255,9 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
 
-> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：非 `--cleanup-only` 模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2。
+> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
+
+> 上游数据文件（属外部依赖）：当日待处理文件 `F09174{YYYYMMDD}{HHMMSS}.csv` 位于 `RR_REMOTE_INPUT_DIR`，由上游按命名契约投放。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`SftpGateway.fetch_daily()` 返回 `False`，`DailyScheduler` 每 `RR_RETRY_INTERVAL_SECONDS`（默认 600 秒）重试，当日不生成 WA0233 / WA0235。属外部依赖，不填臆造取值。
 
 ---
 
@@ -207,6 +280,8 @@ python -m unittest discover -s tests -v
 
 覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「20 小时硬截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
 
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 49 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 45 项）。`curl http://localhost:8000/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+
 ---
 
 ## 10. 兼容性说明
@@ -219,7 +294,7 @@ python -m unittest discover -s tests -v
 
 ### 为什么不是「可不可以」，而是「必须」
 
-改用本地 SQLite 之后，数据库变成 `output/results.db` 这个**文件**，不再有主机、端口和网络协议。原来那个用 SQLAlchemy `AsyncSession` 连远程 MySQL 的独立服务，跨进程尤其跨机器**已经连不上这份数据**。所以两个 `rejectReasonEcho` 接口要么搬进同一个代码库/同一台机器直连文件，要么这项业务就断供。融入是代价最小、也最稳妥的一条路。
+汇总库是 `output/results.db` 这个本地**文件**，不提供主机、端口和网络协议，因此两个 `rejectReasonEcho` 接口必须与写侧同处一个代码库 / 同一台机器直连该文件。
 
 ### 三条天然对齐的契约（所以搬起来很轻）
 
@@ -228,8 +303,6 @@ python -m unittest discover -s tests -v
 | 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `pro_type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
 | 占比行 | `f"{label:<60} {percent:^40}\n"` | 取行首标签 + 行尾 `xx.xx%` |
-
-也就是说，写侧产物本来就是按读侧的解析格式设计的，不需要做数据迁移或改表。
 
 ### 融入时一并收拾的适配点
 
@@ -245,7 +318,7 @@ python -m unittest discover -s tests -v
 | 8 | 无并发控制、库内数据无过期 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 | 调度与查询互相阻塞、`results.db` 无限增长 |
 | 9 | 启动需全套外部凭据 | `--serve` 只校验 3 项 `RR_MODEL_*` | 纯查询服务被逼着填 SFTP 密码 |
 
-请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议**全部保持原样**，前端不用改。
+请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议。
 
 ### 运行
 
@@ -264,9 +337,9 @@ curl -N -X POST http://localhost:8000/api/rejectReasonEchoOne \
 curl http://localhost:8000/api/health              # 查库路径、行数、业务白名单
 ```
 
-调度仍按原方式常驻（`python -m reject_reason`）；两个进程共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响。
+调度常驻（`python -m reject_reason`）；两个进程共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响。
 
-> 备选：若不想搬代码，也可以让原服务与本项目部署在**同一台机器**、把它的连接层改成直连同一个 SQLite 文件；但只要还有跨机访问需求，本地文件库就不适用，需要换回网络型数据库或加一层 API。
+> 能力边界：本地文件库不提供跨机网络访问；若有跨机访问需求，需改用网络型数据库或加一层 API。
 
 ### 已知口径限制
 
