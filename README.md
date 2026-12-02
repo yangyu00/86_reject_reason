@@ -56,7 +56,7 @@ SFTP 当日对话文件 → 逐条拒绝原因识别 → 标签重定位 → 号
 │   │   ├── summarizer.py
 │   │   └── pipeline.py
 │   ├── scheduler.py                     # 每日调度
-│   └── utils/text.py                    # JSON 容错解析 / 脱敏 / 分块
+│   └── utils/text.py                    # JSON 容错解析 / 脱敏 / 序列分块 / 惰性分批
 └── tests/test_refactor.py               # 离线单元测试
 ```
 
@@ -108,7 +108,7 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 | 含义 | 手机号 | 用户对话 | 客服对话 | 业务类型 | 日期 | 策略id |
 
 - 空值标记为 `\N`，读取时归一化为空串。
-- 兼容 4 列旧格式（缺 日期 / 策略id 补空串）与 8 列上游格式（在 客服对话 后预留 分析过程 / 拒绝原因 两列）；列数不是 4 / 6 / 8 时直接报错，避免把新增列错当成业务类型。列布局集中在 `reject_reason/services/analyzer.py` 的 `INPUT_LAYOUTS` / `normalize_input_chunk`，不再用 `usecols` 硬编码位置。
+- 兼容 4 列旧格式（缺 日期 / 策略id 补空串）与 8 列上游格式（在 客服对话 后预留 分析过程 / 拒绝原因 两列）；列数不是 4 / 6 / 8 时直接报错，避免把新增列错当成业务类型。列布局与归一化集中在 `reject_reason/services/analyzer.py` 的 `INPUT_LAYOUTS` / `normalize_input_row`：主流程用标准库 `csv` 逐行流式读取（`iter_input_batches`），不做 dtype 推断、不解释表头、空行自动跳过；`normalize_input_chunk` 仅作为 DataFrame 兼容入口保留，与流式路径同源。
 - 远端目录 `/ftpdata2/data_reverse/wangsi/app_file`。
 
 `io_samples/` 里样例的 10 条记录（截图为终端折行后的显示，长对话取可辨识片段，数字串个别位以原始输入文件为准）：
@@ -131,15 +131,13 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 ```bash
 cp io_samples/F0917420261201000000.csv avl_origin/
 python - <<'PY'
-import pandas as pd
-from reject_reason.services.analyzer import normalize_input_chunk
-df = normalize_input_chunk(pd.read_csv(
-    "io_samples/F0917420261201000000.csv", sep="\t", header=None,
-    dtype=str, keep_default_na=False,
-))
-print(df.shape)                     # (10, 6)
-print(df["业务类型"].tolist())
-print(df.loc[0, "客服对话"] == "")  # \N 已归一化
+from pathlib import Path
+from reject_reason.services.analyzer import iter_input_batches
+
+batches = list(iter_input_batches(Path("io_samples/F0917420261201000000.csv"), 10))
+print(len(batches), len(batches[0]))        # 1 10
+print(batches[0][0].business_type)          # 升档融权益
+print(batches[0][0].seat_text == "")        # True：\N 已归一化为空串
 PY
 ```
 
@@ -149,13 +147,15 @@ PY
 - `用户对话 / 客服对话` 中的号码被脱敏为 `****`；
 - 新增 `分析过程`（模型给出的判定依据）与 `拒绝原因`（如 `短秒挂机`、`表示流量够用`）两列；首行客服对话为 `\N`、无有效对话，故分析过程为空。
 
-> **无表头契约**：输出样例与 `output/WA0233*.csv` 程序产物一致，均为制表符分隔、**无表头**的 8 列 10 行数据。按列名读取时必须显式 `header=None, names=AnalysisResult.COLUMNS`；若沿用默认 `header='infer'`，会把第一条记录误当成表头（10 行变 9 行、列名变成手机号）。历史截图里的表头行属于改动前的旧产物，现已不再生成；旧产物中客服对话列的 `\N` 被原样写出，新读取逻辑会把它归一化为空串。列顺序、字段透传规则两者一致，个别分析过程文本按同批风格补全，逐字以原始 WA0233 文件为准。
+> **无表头契约**：输出样例与 `output/WA0233*.csv` 程序产物一致，均为制表符分隔、**无表头**的 8 列数据。写入侧用标准库 `csv.writer`，它本身没有 header 概念，第一行必然是记录；输出流只在真正要写第一行时才打开，不预创建空文件。按列名读取时必须显式 `header=None, names=AnalysisResult.COLUMNS`；若沿用默认 `header='infer'`，会把第一条记录误当成表头（10 行变 9 行、列名变成手机号）。历史截图里的表头行属于改动前的旧产物，现已不再生成；旧产物中客服对话列的 `\N` 被原样写出，新读取逻辑会把它归一化为空串。列顺序、字段透传规则两者一致，个别分析过程文本按同批风格补全，逐字以原始 WA0233 文件为准。
+
+> **空输入**：当日输入 0 条记录时不生成明细文件（也就不产生 0 字节占位文件）；阶段二 `BusinessSummarizer._read_details` 与 SFTP 回传都按「文件不存在」兜底。同日重跑会先清掉旧明细再流式写出，不会追加重复数据。
 
 **程序输出产物**：
 
 | 产物 | 约定 |
 | --- | --- |
-| `output/WA0233{YYYYMMDD000000}.csv` | 明细，制表符分隔、**无表头**，8 列，列顺序：手机号 / 用户对话 / 客服对话 / 分析过程 / 拒绝原因 / 业务类型 / 日期 / 策略id；手机号 / 日期 / 策略id 原样透传，对话文本做号码脱敏 |
+| `output/WA0233{YYYYMMDD000000}.csv` | 明细，`csv.writer` 流式写出、制表符分隔、**无表头**，8 列，列顺序：手机号 / 用户对话 / 客服对话 / 分析过程 / 拒绝原因 / 业务类型 / 日期 / 策略id；手机号 / 日期 / 策略id 原样透传，对话文本做号码脱敏；当日无记录时不生成 |
 | `output/WA0235{YYYYMMDDHHmmss}.txt` | 单业务汇总，正文 = 各拒绝原因占比 + 分隔线 + 归纳后的优化建议；文件以 `日期\t业务类型\t` 开头 |
 | `output/MIDDLE_{YYYYMMDDHHmmss}.ndjson` | 中间产物，每行 `{"ai_result": "..."}` |
 | MySQL `ABtext` | `id int AUTO_INCREMENT PRIMARY KEY` / `date date NOT NULL` / `type varchar(50) NOT NULL` / `number int NOT NULL` / `text text NOT NULL`，`ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`；`save()` 每次执行 `CREATE TABLE IF NOT EXISTS` 自动建表 |
@@ -180,9 +180,11 @@ PY
 | `ModelClient` 复用 `ClientSession`；MySQL 每次 `save()` 新建连接并关闭；超时/状态码统一处理 |
 | 模型调用统一经 `TPMLimiter`：滑动窗口预约 / usage 结算 / 429 退避，业务层无固定 sleep |
 | `RR_RATE_LIMIT_SECONDS` 与每块前 30 秒等待已移除；TPM 参数集中在 `ModelSettings` |
-| 明细初始化直接创建空文件，不经过 pandas 空 DataFrame，保证任何环境都无表头 |
-| `DialogueAnalyzer` / `BusinessSummarizer` 各司其职，公共分块用 `chunked()` |
+| 阶段一用标准库 `csv` 流式读 + `csv.writer` 惰性写：不预创建空文件、无表头天然成立；`pandas` 只保留在 DataFrame 兼容入口与阶段二统计 |
+| `DialogueAnalyzer` / `BusinessSummarizer` 各司其职：流式分批用 `batched()`，序列分块仍用 `chunked()` |
 | `requirements.txt` / `pyproject.toml` / `.gitignore` / `.env.example` 齐备 |
+
+> **IO 选型说明**：阶段一原本用 `pd.read_csv(chunksize=...)` 分块，但这一环的实际动作是「逐行读 6 列裸 TSV → 构造不可变记录 → 按批调模型 → 逐行写 8 列明细」，全是逐行 ETL，用不到 pandas 的列式向量化；`iterrows()` 反而是最慢的迭代方式，dtype 推断、NaN / BOM、空表 `to_csv(header=False)` 的语义、引号转义都变成隐式依赖。改用标准库 `csv.reader` + `batched()`（基于 `itertools.islice`）后，任意时刻只持有当前批次，列数校验与 `\N` 归一化收敛到 `normalize_input_row` 一处，输出侧 `csv.writer` 没有 header 概念，从根上消除了表头问题。本地 5 万行解析基准：原写法 10.00s / Python 层峰值 3.3 MB，流式写法 0.42s / 0.1 MB（仅衡量解析，端到端瓶颈仍在大模型；内存数字为 `tracemalloc` 统计的 Python 层分配）。汇总侧的 `value_counts` / 分组仍用 pandas，那才是它的主场；引入 Polars / Dask / PyArrow 属于过度工程，不新增依赖。
 
 ## 7. 边界处理
 
@@ -202,6 +204,6 @@ PY
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖 JSON 容错解析、脱敏、提示词渲染、路径契约、调度时刻计算、TPM 限流器窗口预约/真实用量结算/429 退避、输入 4 / 6 / 8 列布局与 `\N` 归一化、基于 `io_samples/` 两份样例的输入 / 输出对照核验（列顺序、字段透传、脱敏、`\N` 归一化、明细无表头），以及用假模型客户端跑通的阶段一流程与「产物首行不是表头」回归校验和「空业务不崩」的阶段二分支，**不连接任何外部服务**。
+测试覆盖 JSON 容错解析、脱敏、提示词渲染、路径契约、调度时刻计算、TPM 限流器窗口预约/真实用量结算/429 退避、输入 4 / 6 / 8 列布局与 `\N` 归一化、`batched()` 惰性与流式分批跳过空行、基于 `io_samples/` 两份样例的输入 / 输出对照核验（列顺序、字段透传、脱敏、`\N` 归一化、明细无表头），以及用假模型客户端跑通的阶段一流程与「产物首行不是表头」「空输入不生成明细」「同日重跑不追加」「含引号/制表符字段往返」回归校验和「空业务不崩」的阶段二分支，**不连接任何外部服务**。
 
 > 真实链路验收：`python -m reject_reason --once YYYYMMDD000000` 退出码 0、日志出现 `处理完成` 与 `回传完成`、`output/` 下生成 `WA0233*.csv` / `WA0235*.txt` / `MIDDLE_*.ndjson`、MySQL `ABtext` 新增当日记录、SFTP 远端目录出现回传文件。

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterator, Sequence, TypeVar
+from itertools import islice
+from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 T = TypeVar("T")
 
@@ -95,8 +96,24 @@ def mask_phone_numbers(text: str | None) -> str:
 
 
 def chunked(items: Sequence[T], size: int) -> Iterator[Sequence[T]]:
-    """把序列切成固定大小的块。"""
+    """把已知长度的序列切成固定大小的块（按切片）。"""
     if size <= 0:
         raise ValueError("size 必须大于 0")
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def batched(items: Iterable[T], size: int) -> Iterator[list[T]]:
+    """把任意可迭代对象（含生成器 / 文件流）惰性切成固定大小的批次。
+
+    与 chunked 的区别：chunked 需要 len() 和切片，会把序列整体留在内存；
+    batched 用 islice 逐批取，任意时刻只持有当前批次，适合流式读取大文件。
+    """
+    if size <= 0:
+        raise ValueError("size 必须大于 0")
+    iterator = iter(items)
+    while True:
+        batch = list(islice(iterator, size))
+        if not batch:
+            return
+        yield batch

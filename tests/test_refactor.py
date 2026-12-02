@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import os
 import tempfile
 import unittest
@@ -24,11 +25,16 @@ from reject_reason.prompts import (
     REJECTION_REASON_PROMPT,
 )
 from reject_reason.scheduler import next_run_delay
-from reject_reason.services.analyzer import DialogueAnalyzer, normalize_input_chunk
+from reject_reason.services.analyzer import (
+    DialogueAnalyzer,
+    iter_input_batches,
+    normalize_input_chunk,
+    normalize_input_row,
+)
 from reject_reason.services.pipeline import Pipeline
 from reject_reason.services.summarizer import BusinessSummarizer
 from reject_reason.settings import ModelSettings, Settings
-from reject_reason.utils.text import chunked, mask_phone_numbers, parse_model_json, strip_think
+from reject_reason.utils.text import batched, chunked, mask_phone_numbers, parse_model_json, strip_think
 
 DATE_STR = "20261201000000"
 
@@ -165,6 +171,54 @@ class AnalyzerTest(unittest.TestCase):
             df = pd.read_csv(outcome.csv_path, sep="\t", header=None, dtype=str)
             self.assertEqual(df.shape, (2, 8))
 
+    def test_no_detail_file_when_input_is_empty(self):
+        """没有记录时不预创建空文件，下游按「文件不存在」兜底。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            settings.input_path(DATE_STR).write_text("", encoding="utf-8")
+
+            outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
+
+            self.assertFalse(outcome.csv_path.exists())
+            self.assertEqual(outcome.business_types, frozenset())
+            df = BusinessSummarizer._read_details(outcome.csv_path)
+            self.assertTrue(df.empty)
+
+    def test_rerun_overwrites_instead_of_appending(self):
+        """同日重跑不留旧数据，也不产生表头行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
+                f.write("13800000001\t用户说不需要\t客服推销套餐\t修复\t2611\t1\n")
+
+            for _ in range(2):
+                outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
+
+            lines = outcome.csv_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("13800000001\t"))
+
+    def test_quoted_field_round_trips(self):
+        """字段内含引号/制表符时，csv.writer 的 quoting 与下游 read_csv 能往返。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = make_settings(Path(tmp))
+            settings.ensure_directories()
+            with settings.input_path(DATE_STR).open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f, delimiter="\t", lineterminator="\n")
+                writer.writerow(["13800000001", '用户说"不需要"', "客服\t对话", "修复", "2611", "1"])
+
+            outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
+
+            df = pd.read_csv(
+                outcome.csv_path, sep="\t", header=None,
+                names=list(AnalysisResult.COLUMNS), dtype=str, keep_default_na=False,
+            )
+            self.assertEqual(df.shape, (1, 8))
+            self.assertEqual(df.loc[0, "用户对话"], '用户说"不需要"')
+            self.assertEqual(df.loc[0, "客服对话"], "客服\t对话")
+
 
 class InputLayoutTest(unittest.TestCase):
     """输入文件列数变化：4 / 6 / 8 列都映射到规范列，空值标记归一化为空串。"""
@@ -202,14 +256,74 @@ class InputLayoutTest(unittest.TestCase):
             normalize_input_chunk(pd.DataFrame([["a", "b", "c"]]))
 
 
+class StreamingIOTest(unittest.TestCase):
+    """标准库 csv 流式读取 + 惰性分批，替代 pandas 分块读取。"""
+
+    def test_batched_is_lazy_and_unbounded(self):
+        consumed: list[int] = []
+
+        def source():
+            for index in range(5):
+                consumed.append(index)
+                yield index
+
+        batches = batched(source(), 2)
+        self.assertEqual(consumed, [])                    # 尚未消费，元素一个都没读
+        self.assertEqual(next(batches), [0, 1])
+        self.assertEqual(consumed, [0, 1])
+        self.assertEqual(list(batches), [[2, 3], [4]])
+        with self.assertRaises(ValueError):
+            list(batched([], 0))
+
+    def test_normalize_input_row_layouts(self):
+        row = ["13800000001", "用户说不需要", r"\N", "套餐升档", "2611", "1396081"]
+        record = normalize_input_row(row)
+        self.assertEqual(record.phone, "13800000001")
+        self.assertEqual(record.seat_text, "")            # \N 归一化
+        self.assertEqual(record.business_type, "套餐升档")
+        self.assertEqual(record.strategy_id, "1396081")
+
+        legacy = normalize_input_row(["1", "用户", "客服", " 修复 "])
+        self.assertEqual(legacy.business_type, "修复")    # strip
+        self.assertEqual(legacy.date_value, "")
+
+        upstream = normalize_input_row(
+            ["1", "用户", "客服", "过程", "原因", "流量包", "2612", "busi_1110"]
+        )
+        self.assertEqual(upstream.business_type, "流量包")
+        self.assertEqual(upstream.strategy_id, "busi_1110")
+
+        with self.assertRaises(ValueError):
+            normalize_input_row(["a", "b", "c"])
+
+    def test_iter_input_batches_skips_blank_lines_and_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "input.csv"
+            path.write_text(
+                "13800000001\t用户A\t客服A\t修复\t2611\t1\n"
+                "\n"
+                "13800000002\t用户B\t客服B\tFTTR\t2612\t2\n"
+                "13800000003\t用户C\t客服C\t修复\t2613\t3\n",
+                encoding="utf-8",
+            )
+            batches = list(iter_input_batches(path, 2))
+            self.assertEqual([len(batch) for batch in batches], [2, 1])
+            self.assertEqual(batches[0][0].phone, "13800000001")
+            self.assertEqual(batches[-1][0].business_type, "修复")
+
+    def test_chunked_still_works_for_sequences(self):
+        """汇总侧仍用 chunked，行为不受新增 batched 影响。"""
+        self.assertEqual([list(g) for g in chunked([1, 2, 3, 4, 5], 2)], [[1, 2], [3, 4], [5]])
+
+
 class SummarizerTest(unittest.TestCase):
     def test_empty_business_does_not_crash(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = make_settings(Path(tmp))
             settings.ensure_directories()
             csv_path = settings.csv_path(DATE_STR)
-            # 明细契约：无表头；直接创建空文件，不经 pandas 空 DataFrame
-            csv_path.write_text("", encoding="utf-8")
+            # 空输入时阶段一不生成明细文件，阶段二按「文件不存在」兜底
+            self.assertFalse(csv_path.exists())
             repo = FakeRepository()
 
             paths = asyncio.run(
@@ -225,6 +339,15 @@ class SummarizerTest(unittest.TestCase):
             self.assertEqual(len(repo.saved), 1)
             self.assertEqual(repo.saved[0].number, 0)
             self.assertFalse(settings.ndjson_path(DATE_STR, paths[0].stem[-6:]).exists())
+
+    def test_legacy_zero_byte_detail_file_is_tolerated(self):
+        """历史遗留的 0 字节明细文件仍按空表读取，列名契约不变。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "WA0233.csv"
+            csv_path.write_text("", encoding="utf-8")
+            df = BusinessSummarizer._read_details(csv_path)
+            self.assertTrue(df.empty)
+            self.assertEqual(tuple(df.columns), AnalysisResult.COLUMNS)
 
 
 class FakeSftp:
