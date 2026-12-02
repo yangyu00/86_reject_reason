@@ -1,4 +1,4 @@
-"""覆盖：文本工具、提示词、配置路径工厂、调度计算、阶段一/阶段二编排。"""
+"""覆盖：文本工具、提示词、配置路径工厂、调度计算、TPM 限流、阶段一/阶段二编排。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pandas as pd
 
 from reject_reason.dotenv import apply_env_file, parse_env_file
+from reject_reason.infra.model_client import ModelClient
+from reject_reason.infra.rate_limiter import TPMLimiter, estimate_tokens
 from reject_reason.models import AnalysisResult
 from reject_reason.prompts import (
     LABELS,
@@ -25,7 +27,7 @@ from reject_reason.scheduler import next_run_delay
 from reject_reason.services.analyzer import DialogueAnalyzer
 from reject_reason.services.pipeline import Pipeline
 from reject_reason.services.summarizer import BusinessSummarizer
-from reject_reason.settings import Settings
+from reject_reason.settings import ModelSettings, Settings
 from reject_reason.utils.text import chunked, mask_phone_numbers, parse_model_json, strip_think
 
 DATE_STR = "20261201000000"
@@ -59,7 +61,6 @@ class FakeRepository:
 
 def make_settings(root: Path) -> Settings:
     return Settings(
-        rate_limit_seconds=0.0,
         dialogue_chunk_size=2,
         summary_chunk_size=2,
         induction_batch_size=2,
@@ -260,6 +261,136 @@ class DotenvTest(unittest.TestCase):
             self.assertEqual(settings.mysql.port, 16308)
             self.assertEqual(settings.model.name, "BIGDATA-YX-JT-75B")
             self.assertEqual(settings.max_concurrency, 8)
+            self.assertEqual(settings.model.tpm_limit, 100000)
+            self.assertFalse(hasattr(settings, "rate_limit_seconds"))
+
+
+class FakeClock:
+    """可推进的单调时钟，让限流器测试不需要真实等待。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += max(seconds, 0.0)
+        await asyncio.sleep(0)
+
+
+class FakeResponse:
+    def __init__(self, status: int, payload: dict, headers: dict | None = None) -> None:
+        self.status = status
+        self._payload = payload
+        self.headers = headers or {}
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        return None
+
+    async def json(self) -> dict:
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, responses) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+        self.closed = False
+
+    def post(self, url, json, headers):  # noqa: A002 - 与 aiohttp 接口对齐
+        self.calls += 1
+        return self._responses.pop(0)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TPMLimiterTest(unittest.TestCase):
+    def test_window_blocks_only_until_oldest_expires(self):
+        clock = FakeClock()
+        limiter = TPMLimiter(tpm_limit=100, safety_ratio=1.0, clock=clock, sleeper=clock.sleep)
+
+        async def scenario():
+            await limiter.acquire(60)
+            clock.now = 1.0
+            await limiter.acquire(30)
+            self.assertEqual(clock.now, 1.0)          # 额度够，零等待
+            await asyncio.wait_for(limiter.acquire(20), timeout=1)
+            return await limiter.stats()
+
+        stats = asyncio.run(scenario())
+        self.assertGreaterEqual(clock.now, 60.0)      # 只等到最早那批过期
+        self.assertEqual(stats["used"], 50)           # 30(未过期) + 20(新预约)
+
+    def test_settle_refunds_overestimate(self):
+        clock = FakeClock()
+        limiter = TPMLimiter(tpm_limit=100, safety_ratio=1.0, clock=clock, sleeper=clock.sleep)
+
+        async def scenario():
+            ticket = await limiter.acquire(80)
+            await limiter.settle(ticket, 10)          # 真实只用了 10
+            await limiter.acquire(90)                  # 10 + 90 = 100，应零等待
+            return await limiter.stats()
+
+        stats = asyncio.run(scenario())
+        self.assertEqual(clock.now, 0.0)
+        self.assertEqual(stats["used"], 100)
+
+    def test_penalize_and_estimate(self):
+        clock = FakeClock()
+        limiter = TPMLimiter(tpm_limit=100, safety_ratio=1.0, clock=clock, sleeper=clock.sleep)
+
+        async def scenario():
+            await limiter.penalize(50)
+            await asyncio.wait_for(limiter.acquire(60), timeout=1)
+            return await limiter.stats()
+
+        stats = asyncio.run(scenario())
+        self.assertGreaterEqual(clock.now, 60.0)
+        self.assertEqual(stats["used"], 60)
+        self.assertEqual(
+            estimate_tokens("a" * 10, "b" * 10, tokens_per_char=1.0, reserve_output_tokens=100),
+            120,
+        )
+
+    def test_model_client_settles_usage_and_retries_429(self):
+        settings = ModelSettings(
+            tpm_limit=100000,
+            tpm_safety_ratio=1.0,
+            tokens_per_char=1.0,
+            reserve_output_tokens=0,
+            max_429_retries=2,
+            retry_429_base_seconds=0.0,
+        )
+        client = ModelClient(settings)
+        client._session = FakeSession([
+            FakeResponse(429, {}, {"Retry-After": "0"}),
+            FakeResponse(200, {
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"total_tokens": 321},
+            }),
+        ])
+
+        async def scenario():
+            text = await client.complete(REJECTION_REASON_PROMPT, "用户输入")
+            return text, await client.limiter.stats(), client._session.calls
+
+        text, stats, calls = asyncio.run(scenario())
+        self.assertEqual(text, "OK")
+        self.assertEqual(calls, 2)
+        estimated = estimate_tokens(
+            REJECTION_REASON_PROMPT.system, "用户输入",
+            tokens_per_char=1.0, reserve_output_tokens=0,
+        )
+        # 429 惩罚事件仍在窗口内 + 成功请求按真实 usage 结算
+        self.assertEqual(stats["used"], 321 + estimated)
 
 
 if __name__ == "__main__":

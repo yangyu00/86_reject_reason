@@ -48,6 +48,7 @@ class BusinessSummarizer:
 
         txt_paths: list[Path] = []
         for business_type in selected:
+            # 仅用于错开秒级文件名时间戳（WA0235{HHMMSS}），不是限流
             await asyncio.sleep(1)
             stamp = datetime.now().strftime("%H%M%S")
             txt_path = settings.txt_path(date_str, stamp)
@@ -117,7 +118,7 @@ class BusinessSummarizer:
         pending: list[str] = []
 
         for group in chunked(rows, settings.summary_chunk_size):
-            await asyncio.sleep(settings.rate_limit_seconds)
+            # 限流由 ModelClient 内的 TPMLimiter 按 token 用量预约，不再按块固定等待
             payload = "\n".join(
                 f"{index + 1}. {row[3]}: {row[2]}"  # 序号. 拒绝原因: 分析过程
                 for index, row in enumerate(group)
@@ -152,7 +153,7 @@ class BusinessSummarizer:
                 items.append(str(payload.get("ai_result") or ""))
 
         while len(items) > 1:
-            await asyncio.sleep(settings.rate_limit_seconds)
+            # 归纳轮次同样不再固定等待，按窗口余量由限流器决定
             batches = [
                 "\n-----------\n".join(group)
                 for group in chunked(items, settings.induction_batch_size)

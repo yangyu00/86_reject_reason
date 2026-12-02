@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -51,7 +50,7 @@ class DialogueAnalyzer:
             keep_default_na=False,
         )
         for chunk in reader:
-            await asyncio.sleep(settings.rate_limit_seconds)
+            # 限流统一由 ModelClient 内的 TPMLimiter 按 token 用量预约，不再按块固定等待
             records = [
                 DialogueRecord(
                     phone=str(row[0]),

@@ -46,13 +46,21 @@ class ModelSettings:
     timeout_seconds: float = 120.0
     verify_ssl: bool = False
 
+    # TPM 自适应限流：按用量预约，不再按块固定等待
+    tpm_limit: int = 100_000                    # 服务端额度：10 万 tokens/分钟
+    tpm_window_seconds: float = 60.0           # 滑动窗口长度
+    tpm_safety_ratio: float = 0.9              # 有效额度 = tpm_limit × ratio，留估算误差缓冲
+    tokens_per_char: float = 1.0               # 输入粗估：字符 → token
+    reserve_output_tokens: int = 1024          # 单次输出预留
+    max_429_retries: int = 3                   # 429 最大重试次数
+    retry_429_base_seconds: float = 2.0        # 429 指数退避基数
+
 
 @dataclass(frozen=True)
 class Settings:
-    # 调度与限流
+    # 调度与分块（TPM 限流参数集中在 ModelSettings）
     update_hour: int = 19
     retry_interval_seconds: float = 600.0
-    rate_limit_seconds: float = 30.0
     dialogue_chunk_size: int = 12
     summary_chunk_size: int = 100
     induction_batch_size: int = 10
@@ -136,7 +144,6 @@ class Settings:
         return cls(
             update_hour=integer("RR_UPDATE_HOUR", 19),
             retry_interval_seconds=decimal("RR_RETRY_INTERVAL_SECONDS", 600.0),
-            rate_limit_seconds=decimal("RR_RATE_LIMIT_SECONDS", 30.0),
             dialogue_chunk_size=integer("RR_DIALOGUE_CHUNK_SIZE", 12),
             summary_chunk_size=integer("RR_SUMMARY_CHUNK_SIZE", 100),
             induction_batch_size=integer("RR_INDUCTION_BATCH_SIZE", 10),
@@ -162,6 +169,13 @@ class Settings:
                 api_key=text("RR_MODEL_KEY"),
                 timeout_seconds=decimal("RR_MODEL_TIMEOUT_SECONDS", 120.0),
                 verify_ssl=boolean("RR_MODEL_VERIFY_SSL", False),
+                tpm_limit=integer("RR_MODEL_TPM_LIMIT", 100_000),
+                tpm_window_seconds=decimal("RR_MODEL_TPM_WINDOW_SECONDS", 60.0),
+                tpm_safety_ratio=decimal("RR_MODEL_TPM_SAFETY_RATIO", 0.9),
+                tokens_per_char=decimal("RR_MODEL_TOKENS_PER_CHAR", 1.0),
+                reserve_output_tokens=integer("RR_MODEL_RESERVE_OUTPUT_TOKENS", 1024),
+                max_429_retries=integer("RR_MODEL_MAX_429_RETRIES", 3),
+                retry_429_base_seconds=decimal("RR_MODEL_RETRY_429_BASE_SECONDS", 2.0),
             ),
         )
 
@@ -182,3 +196,11 @@ class Settings:
             raise ConfigurationError("缺少必需环境变量：" + ", ".join(missing))
         if not 0 <= self.update_hour <= 23:
             raise ConfigurationError("RR_UPDATE_HOUR 必须在 0~23 之间")
+        if self.model.tpm_limit <= 0:
+            raise ConfigurationError("RR_MODEL_TPM_LIMIT 必须大于 0")
+        if self.model.tpm_window_seconds <= 0:
+            raise ConfigurationError("RR_MODEL_TPM_WINDOW_SECONDS 必须大于 0")
+        if not 0 < self.model.tpm_safety_ratio <= 1:
+            raise ConfigurationError("RR_MODEL_TPM_SAFETY_RATIO 必须在 (0, 1] 之间")
+        if self.model.tokens_per_char <= 0:
+            raise ConfigurationError("RR_MODEL_TOKENS_PER_CHAR 必须大于 0")

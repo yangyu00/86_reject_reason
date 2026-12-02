@@ -9,7 +9,7 @@
     ↓
 提示词     prompts/        四个显式导出的 Prompt 值对象 + 28 类标准标签
     ↓
-基础设施   infra/          ModelClient（大模型）· SftpGateway（取数/回传）· ResultRepository（入库）
+基础设施   infra/          ModelClient（大模型）· TPMLimiter（按量限流）· SftpGateway（取数/回传）· ResultRepository（入库）
     ↓
 业务服务   services/       DialogueAnalyzer（阶段一）· BusinessSummarizer（阶段二）· Pipeline（编排）
     ↓
@@ -45,6 +45,7 @@ SFTP 当日对话文件 → 逐条拒绝原因识别 → 标签重定位 → 号
 │   │   └── product_opt_sum.py           # 分层归纳
 │   ├── infra/                           # 外部 IO
 │   │   ├── model_client.py
+│   │   ├── rate_limiter.py              # TPM 自适应限流器
 │   │   ├── sftp_client.py
 │   │   └── mysql_repository.py
 │   ├── services/                        # 业务编排
@@ -75,16 +76,19 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 
 ## 4. 配置
 
-所有可变项通过 `RR_*` 环境变量注入，启动时由 `apply_env_file()` 从项目根 `.env` 补齐，`Settings.from_env()` 统一构造；路径、前缀、分块大小、限流时长全部是 `Settings` 的字段，测试可直接构造自定义实例。
+所有可变项通过 `RR_*` 环境变量注入，启动时由 `apply_env_file()` 从项目根 `.env` 补齐，`Settings.from_env()` 统一构造；路径、前缀、分块大小、TPM 限流参数全部是 `Settings` 的字段，测试可直接构造自定义实例。
 
 | 分组 | 变量 | 默认值 |
 | --- | --- | --- |
 | 调度 | `RR_UPDATE_HOUR` / `RR_RETRY_INTERVAL_SECONDS` | `19` / `600` |
-| 限流 | `RR_RATE_LIMIT_SECONDS` / `RR_MAX_CONCURRENCY` | `30` / `8` |
+| TPM 限流 | `RR_MODEL_TPM_LIMIT` / `RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_TOKENS_PER_CHAR` / `RR_MODEL_MAX_429_RETRIES` | `100000` / `0.9` / `1.0` / `3` |
+| 并发 | `RR_MAX_CONCURRENCY` | `8` |
 | 分块 | `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` | `12` / `100` / `10` |
 | SFTP | `RR_SFTP_HOST/PORT/USER/PASSWORD`、`RR_REMOTE_INPUT_DIR`、`RR_REMOTE_OUTPUT_DIR` | 主机/账号/口令无默认且 `Settings.validate()` 必填；两个远端目录分别默认 `/ftpdata2/data_reverse/wangsi/app_file`、`/bassgpfs2/data_reverse/wangsi`，不填即用默认值（不在必填列表） |
 | MySQL | `RR_MYSQL_HOST/PORT/USER/PASSWORD/DB` | 库默认 `reject_reason` |
 | 大模型 | `RR_MODEL_NAME/BASE_URL/KEY/TIMEOUT_SECONDS/VERIFY_SSL` | 超时 120s，默认不校验 SSL |
+
+**TPM 自适应限流（替代每块前固定 30 秒 sleep）**：`infra/rate_limiter.py` 维护一个 60 秒滑动窗口，有效额度 = `RR_MODEL_TPM_LIMIT × RR_MODEL_TPM_SAFETY_RATIO`（默认 100000 × 0.9 = 90000 tokens/分钟）。每次请求前按 `len(system + user) × RR_MODEL_TOKENS_PER_CHAR + RR_MODEL_RESERVE_OUTPUT_TOKENS` 预估并原子预约；窗口不足时只等到最早一批预约过期——短块零等待、长块自动多等。响应带 `usage` 时按真实 `total_tokens` 结算（高估退还、低估补记）；服务端仍返回 429 时按 `Retry-After` / 指数退避重试，并在窗口内插入惩罚事件。内网模型 tokenizer 未知，故用「字符比粗估 + 安全系数 + 实测校正」三重保险；若 429 仍频繁，调大 `RR_MODEL_TOKENS_PER_CHAR` 或调小 `RR_MODEL_TPM_SAFETY_RATIO`。窗口长度、输出预留、退避基数分别由 `RR_MODEL_TPM_WINDOW_SECONDS` / `RR_MODEL_RESERVE_OUTPUT_TOKENS` / `RR_MODEL_RETRY_429_BASE_SECONDS` 调整（默认 60s / 1024 / 2s）。旧键 `RR_RATE_LIMIT_SECONDS` 已废弃，若旧 `.env` 仍保留会被忽略。
 
 > **外部依赖（属外部依赖）**：换环境时 `RR_SFTP_HOST/PORT/USER/PASSWORD`、`RR_MYSQL_HOST/PORT/USER/PASSWORD/DB`、`RR_MODEL_NAME/BASE_URL/KEY` 及 `RR_REMOTE_INPUT_DIR` / `RR_REMOTE_OUTPUT_DIR` 需由部署方提供；获取渠道：<待填写>，责任人：<待填写>。`.env.example` 为同名占位模板，不提供真实取值。缺项时 `Settings.validate()` 抛 `ConfigurationError`，`main()` 返回退出码 2。
 
@@ -123,6 +127,8 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 | 异常向上抛出，调度层显式记录失败且不回传 |
 | 同步 `paramiko` / `pymysql` 由 `asyncio.to_thread` 包裹 |
 | `ModelClient` 复用 `ClientSession`；MySQL 每次 `save()` 新建连接并关闭；超时/状态码统一处理 |
+| 模型调用统一经 `TPMLimiter`：滑动窗口预约 / usage 结算 / 429 退避，业务层无固定 sleep |
+| `RR_RATE_LIMIT_SECONDS` 与每块前 30 秒等待已移除；TPM 参数集中在 `ModelSettings` |
 | 直接生成无表头文件 |
 | `DialogueAnalyzer` / `BusinessSummarizer` 各司其职，公共分块用 `chunked()` |
 | `requirements.txt` / `pyproject.toml` / `.gitignore` / `.env.example` 齐备 |
@@ -135,8 +141,9 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 4. **空业务分支**：某业务当天 0 条时写「（当日无数据）」并跳过建议归纳，其余业务照常处理。
 5. **单业务入库失败**：单条入库异常记录日志后继续，其余业务不受影响。
 6. **失败不回传**：只有完整成功才回传，失败留在下一轮调度或人工介入。
+7. **限流失败兜底**：无 `usage` 字段或调用异常时保留原预估不退还；429 重试耗尽返回空串兜底，单条失败不影响整批。
 
-> 运行约束：输入为空/缺失时每 10 分钟重试取数；当天成功后直接休眠到次日 19:00；业务类型与白名单取交集（交集为空时不生成汇总）；每块前的 30 秒限流。
+> 运行约束：输入为空/缺失时每 10 分钟重试取数；当天成功后直接休眠到次日 19:00；业务类型与白名单取交集（交集为空时不生成汇总）；所有模型调用统一经 TPM 自适应限流器（按用量预约、按真实 usage 结算、429 退避），不再按块固定等待 30 秒。
 
 ## 8. 测试
 
@@ -144,6 +151,6 @@ python -m reject_reason --no-env-file                   # 只用进程环境变�
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖 JSON 容错解析、脱敏、提示词渲染、路径契约、调度时刻计算，以及用假模型客户端跑通的阶段一流程和「空业务不崩」的阶段二分支，**不连接任何外部服务**。
+测试覆盖 JSON 容错解析、脱敏、提示词渲染、路径契约、调度时刻计算、TPM 限流器窗口预约/真实用量结算/429 退避，以及用假模型客户端跑通的阶段一流程和「空业务不崩」的阶段二分支，**不连接任何外部服务**。
 
 > 真实链路验收：`python -m reject_reason --once YYYYMMDD000000` 退出码 0、日志出现 `处理完成` 与 `回传完成`、`output/` 下生成 `WA0233*.csv` / `WA0235*.txt` / `MIDDLE_*.ndjson`、MySQL `ABtext` 新增当日记录、SFTP 远端目录出现回传文件。
