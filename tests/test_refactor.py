@@ -24,7 +24,7 @@ from reject_reason.prompts import (
     REJECTION_REASON_PROMPT,
 )
 from reject_reason.scheduler import next_run_delay
-from reject_reason.services.analyzer import DialogueAnalyzer
+from reject_reason.services.analyzer import DialogueAnalyzer, normalize_input_chunk
 from reject_reason.services.pipeline import Pipeline
 from reject_reason.services.summarizer import BusinessSummarizer
 from reject_reason.settings import ModelSettings, Settings
@@ -131,18 +131,57 @@ class AnalyzerTest(unittest.TestCase):
             settings = make_settings(Path(tmp))
             settings.ensure_directories()
             with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
-                f.write("13800000001\t用户说不需要\t客服推销套餐\t修复\n")
-                f.write("13800000002\t用户说太贵\t客服推销宽带\t修复\n")
-                f.write("13800000003\t用户说再想想\t客服推销FTTR\tFTTR\n")
+                f.write("13800000001\t用户说不需要\t客服推销套餐\t修复\t26112511191288520846748\t1396081\n")
+                f.write("13800000002\t用户说太贵\t客服推销宽带\t修复\t26112309014779720833869\t1402802\n")
+                f.write("13800000003\t用户说再想想\t客服推销FTTR\tFTTR\t26112611145305820827588\t1393667\n")
 
             outcome = asyncio.run(DialogueAnalyzer(FakeClient(), settings).run(DATE_STR))
 
             self.assertEqual(outcome.business_types, frozenset({"修复", "FTTR"}))
             df = pd.read_csv(outcome.csv_path, sep="\t", header=None, dtype=str)
-            self.assertEqual(df.shape, (3, 5))
-            self.assertEqual(df.iloc[0, 0], "用户说不需要")  # 第一行为数据，无表头
-            self.assertTrue((df.iloc[:, 3] == "表示流量够用").all())  # label_idx=2 映射
-            self.assertEqual(df.iloc[0, 4], "修复")
+            self.assertEqual(df.shape, (3, 8))
+            self.assertEqual(df.iloc[0, 0], "13800000001")  # 手机号透传，第一行为数据、无表头
+            self.assertEqual(df.iloc[0, 1], "用户说不需要")
+            self.assertTrue((df.iloc[:, 4] == "表示流量够用").all())  # 拒绝原因，label_idx=2 映射
+            self.assertEqual(df.iloc[0, 5], "修复")                  # 业务类型取第 4 个输入列
+            self.assertEqual(df.iloc[0, 6], "26112511191288520846748")  # 日期
+            self.assertEqual(df.iloc[0, 7], "1396081")                 # 策略id
+
+
+class InputLayoutTest(unittest.TestCase):
+    """输入文件列数变化：4 / 6 / 8 列都映射到规范列，空值标记归一化为空串。"""
+
+    def test_six_columns_current_input(self):
+        raw = pd.DataFrame([
+            ["13800000001", "用户说不需要", r"\N", "套餐升档",
+             "26112511191288520846748", "1396081"],
+        ])
+        df = normalize_input_chunk(raw)
+        self.assertEqual(df.loc[0, "业务类型"], "套餐升档")
+        self.assertEqual(df.loc[0, "日期"], "26112511191288520846748")
+        self.assertEqual(df.loc[0, "策略id"], "1396081")
+        self.assertEqual(df.loc[0, "客服对话"], "")
+
+    def test_four_columns_legacy(self):
+        df = normalize_input_chunk(pd.DataFrame([
+            ["13800000001", "用户说不需要", "客服推销套餐", "修复"],
+        ]))
+        self.assertEqual(df.loc[0, "业务类型"], "修复")
+        self.assertEqual(df.loc[0, "日期"], "")
+        self.assertEqual(df.loc[0, "策略id"], "")
+
+    def test_eight_columns_with_prefilled_slots(self):
+        df = normalize_input_chunk(pd.DataFrame([
+            ["13800000001", "用户说不需要", "客服推销套餐", "过程", "原因",
+             "流量包", "26112309014779720833869", "busi_1110"],
+        ]))
+        self.assertEqual(df.loc[0, "业务类型"], "流量包")
+        self.assertEqual(df.loc[0, "日期"], "26112309014779720833869")
+        self.assertEqual(df.loc[0, "策略id"], "busi_1110")
+
+    def test_unsupported_column_count_raises(self):
+        with self.assertRaises(ValueError):
+            normalize_input_chunk(pd.DataFrame([["a", "b", "c"]]))
 
 
 class SummarizerTest(unittest.TestCase):
@@ -189,7 +228,10 @@ class PipelineTest(unittest.TestCase):
             settings.ensure_directories()
             with settings.input_path(DATE_STR).open("w", encoding="utf-8") as f:
                 for index in range(3):
-                    f.write(f"1380000000{index}\t用户说不需要\t客服推销套餐\t修复\n")
+                    f.write(
+                        f"1380000000{index}\t用户说不需要\t客服推销套餐\t修复\t"
+                        f"2611251119128852084674{index}\t139608{index}\n"
+                    )
 
             client, sftp, repo = FakeClient(), FakeSftp(), FakeRepository()
             result = asyncio.run(

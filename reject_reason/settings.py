@@ -8,11 +8,19 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import ClassVar, Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-DEFAULT_BUSINESS_TYPES = frozenset({"模组升档", "宽带新装", "修复", "宽带提速", "FTTR"})
+# 输入文件旧后缀 .AVL、现后缀 .csv，内容始终是 \t 分隔的 TSV；改版后业务类型换成外呼策略口径
+#（见 io_samples/F0917420261201000000.csv），
+# 旧口径仍保留，兼容历史文件；汇总阶段仍按「当日收集类型 ∩ 白名单」取交集。
+DEFAULT_BUSINESS_TYPES = frozenset(
+    {
+        "升档融权益", "流量包", "中高端风险修复", "套餐升档",
+        "模组升档", "宽带新装", "修复", "宽带提速", "FTTR",
+    }
+)
 
 
 class ConfigurationError(RuntimeError):
@@ -71,7 +79,9 @@ class Settings:
     input_prefix: str = "F09174"
     output_csv_prefix: str = "WA0233"
     output_txt_prefix: str = "WA0235"
-    file_suffix: str = "csv"
+    # 项目以前上传的是 .AVL 后缀，现在上游改为 .csv；
+    # 文件内容始终是制表符 \t 分隔的 TSV，不是逗号分隔的 CSV，勿因后缀误判分隔符
+    input_suffix: str = "csv"
 
     local_input_dir: Path = PROJECT_ROOT / "avl_origin"
     local_output_dir: Path = PROJECT_ROOT / "output"
@@ -89,7 +99,7 @@ class Settings:
         return date_str[:8]
 
     def input_filename(self, date_str: str) -> str:
-        return f"{self.input_prefix}{date_str}.{self.file_suffix}"
+        return f"{self.input_prefix}{date_str}.{self.input_suffix}"
 
     def input_path(self, date_str: str) -> Path:
         return self.local_input_dir / self.input_filename(date_str)

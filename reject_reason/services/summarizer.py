@@ -114,14 +114,15 @@ class BusinessSummarizer:
     async def _write_suggestions(self, data: pd.DataFrame, ndjson_path: Path) -> None:
         """每 100 条拼一份提示词，攒满并发上限后批量调用并写入 NDJSON。"""
         settings = self.settings
-        rows = list(data.itertuples(index=False, name=None))
+        # 明细列扩展为 8 列后不再依赖位置索引，按列名取值
+        pairs = list(zip(data["拒绝原因"], data["分析过程"]))
         pending: list[str] = []
 
-        for group in chunked(rows, settings.summary_chunk_size):
+        for group in chunked(pairs, settings.summary_chunk_size):
             # 限流由 ModelClient 内的 TPMLimiter 按 token 用量预约，不再按块固定等待
             payload = "\n".join(
-                f"{index + 1}. {row[3]}: {row[2]}"  # 序号. 拒绝原因: 分析过程
-                for index, row in enumerate(group)
+                f"{index + 1}. {reason}: {process}"  # 序号. 拒绝原因: 分析过程
+                for index, (reason, process) in enumerate(group)
             )
             pending.append(PRODUCT_OPT_PART_PROMPT.render(input_str=payload))
             if len(pending) < settings.max_concurrency:
