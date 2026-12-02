@@ -4,6 +4,8 @@
 
 一句话链路：**SFTP 当天唯一 F0917 文件 → 逐条大模型识别 → WA0233 并立即回传 → 按业务统计占比 + LLM 优化建议 → 每业务一份 WA0235 → 入库 + 回传**。
 
+读侧闭环：原本独立的两个查询接口 `rejectReasonEchoAll` / `rejectReasonEchoOne` 已融入本项目（见第 11 节）。换成本地 SQLite 之后库是一个**文件**、不提供网络端点，外部服务无法再远程连接它——把查询侧搬进同一个代码库、指向同一份 `results.db`，是让这项业务继续存活的必然路径。
+
 ---
 
 ## 1. 当前实现要点
@@ -30,7 +32,7 @@
 
 ```
 .
-├── pyproject.toml / requirements.txt     # aiohttp / paramiko / PyMySQL
+├── pyproject.toml / requirements.txt     # aiohttp / paramiko（sqlite3 为标准库）
 ├── .env.example                          # 全部可覆盖项占位模板
 ├── .gitignore                            # 忽略 .env、inbox、output
 ├── README.md
@@ -42,12 +44,20 @@
 ├── output/                               # 唯一输出目录
 │   ├── WA0233{YYYYMMDD000000}.csv
 │   ├── WA0235{YYYYMMDDHHMMSS}.txt       # 每个业务类型一份
+│   ├── results.db                       # 本地 SQLite 汇总库（ABtext 表，运行期生成）
 │   └── .state/stage1_{YYYYMMDD}.db      # 阶段一 checkpoint
 ├── reject_reason/
 │   ├── __main__.py / scheduler.py        # CLI 与每日调度
 │   ├── settings.py / models.py           # 配置与数据契约
 │   ├── prompts/                          # Prompt 值对象、28 类标签、本地对齐
-│   ├── infra/                            # 模型 / SFTP / MySQL / TPM 限流 / 保留期
+│   ├── infra/                            # 模型 / SFTP / 本地 SQLite / TPM 限流 / 保留期
+│   ├── api/                              # 读侧查询层：两个 Echo 接口 + 解析 + NDJSON 流
+│   │   ├── app.py                        # FastAPI 路由（可选依赖）
+│   │   ├── query_service.py              # 查本地 SQLite（asyncio.to_thread）
+│   │   ├── parsing.py                    # 占比分布正文反向解析 / 日期归一化
+│   │   ├── streaming.py                  # NDJSON 流式协议
+│   │   └── date_extract.py               # 复用 ModelClient 抽查询日期
+│   ├── web.py                            # --serve 入口（可选依赖）
 │   ├── services/
 │   │   ├── checkpoint.py                 # SQLite 状态
 │   │   ├── analyzer.py                   # 阶段一（单次调用 + 20h 硬截止）
@@ -66,7 +76,7 @@
 
 1. **SFTP 取数**：远端每天只生成一个待处理文件。`SftpGateway.fetch_daily()` 列出远端输入目录，按 `F09174{当天8位日期}{6位时间}.csv` 发现（精确文件名优先），落 `.part` 后原子替换到 `inbox/F09174{date_str}.csv`，并二次校验非空。未就绪时由 `DailyScheduler` 每 10 分钟重试。
 2. **逐条分析 → WA0233 → 回传**：`DialogueAnalyzer` 对每条对话调一次大模型，产出「分析过程」和标准「拒绝原因」，写出 `output/WA0233{YYYYMMDD000000}.csv`，`Pipeline` 立刻调 `upload_detail()` 回传远端。
-3. **占比 + 建议 → WA0235 → 入库 + 回传**：`BusinessSummarizer` 按业务类型统计拒绝原因占比，用 LLM 分段生成再分层归纳出优化建议，每个业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，批量写入 MySQL `ABtext`，最后 `upload_summaries()` 回传。
+3. **占比 + 建议 → WA0235 → 入库 + 回传**：`BusinessSummarizer` 按业务类型统计拒绝原因占比，用 LLM 分段生成再分层归纳出优化建议，每个业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，批量写入本地 SQLite 库的 `ABtext` 表，最后 `upload_summaries()` 回传。
 
 ---
 
@@ -128,7 +138,7 @@
 2. 分布块后 **2 个空行 + 80 个 `=` + 1 个空行**；
 3. 分层归纳后的优化建议原文。
 
-落盘内容 = `f"{日期}\t{业务类型}\t{body}"`；入库 `ABtext.text` 存的是 `body`（不含前缀），`number` 为该业务当日明细条数。业务类型取「当日实际明细 ∩ 白名单」，没有明细的业务不生成汇总。`io_samples/` 三份样例与程序产物同源，`tests/` 会逐段核验格式。
+落盘内容 = `f"{日期}\t{业务类型}\t{body}"`；入库本地 SQLite 的 `ABtext.text` 存的是 `body`（不含前缀），`number` 为该业务当日明细条数。业务类型取「当日实际明细 ∩ 白名单」，没有明细的业务不生成汇总。`io_samples/` 三份样例与程序产物同源，`tests/` 会逐段核验格式。
 
 ---
 
@@ -136,18 +146,20 @@
 
 ```bash
 pip install -r requirements.txt            # 或 pip install -e .
-cp .env.example .env && vi .env            # 填 SFTP / MySQL / 模型凭据
+cp .env.example .env && vi .env            # 填 SFTP / 模型凭据（SQLite 无需凭据）
 python -m reject_reason                    # 常驻，每日 19:00 触发
 python -m reject_reason --once 20261201000000   # 立即跑一次
-python -m reject_reason --cleanup-only    # 只做保留期清理
+python -m reject_reason --cleanup-only    # 只做保留期清理（本地 + 远端 + 汇总库）
 RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only
+pip install -e ".[web]"                   # 仅查询 API 需要（fastapi / uvicorn / pydantic）
+python -m reject_reason --serve --port 8000   # 起查询 API，只要求 3 项 RR_MODEL_* 凭据
 RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # 演练 60s 截止
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
 另有参数：`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
 
-`.env` 由标准库加载，进程里已有的同名环境变量优先；非 `--cleanup-only` 模式下缺 9 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
+`.env` 由标准库加载，进程里已有的同名环境变量优先；非 `--cleanup-only` 模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
 > 运行约束：Python >= 3.9，单进程 asyncio；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
 > 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次，随后休眠到次日触发点。
@@ -166,12 +178,13 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 分块 | `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` / `RR_DYNAMIC_CHUNKING` | `0` / `0` / `0` / `true` |
 | 业务白名单 | `RR_BUSINESS_TYPES`（逗号分隔） | 内置 9 类并集 |
 | 目录 | `RR_LOCAL_INPUT_DIR` / `RR_REMOTE_INPUT_DIR` / `RR_REMOTE_OUTPUT_DIR` | `inbox/` / 见模板 / 见模板 |
-| SFTP / MySQL / 模型 | `RR_SFTP_*` / `RR_MYSQL_*` / `RR_MODEL_*` | 见 `.env.example` |
+| SFTP / 本地 SQLite / 模型 | `RR_SFTP_*` / `RR_SQLITE_DB_PATH` / `RR_MODEL_*` | 见 `.env.example` |
 | 保留期 | `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` |
+| 查询 API（可选） | `--serve` / `--host` / `--port` / `pip install -e ".[web]"` | 不开 / `0.0.0.0` / `8000` |
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
 
-> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MYSQL_HOST` / `RR_MYSQL_USER` / `RR_MYSQL_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 9 项，`.env.example` 中仅给出占位值。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：非 `--cleanup-only` 模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2。
+> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：非 `--cleanup-only` 模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2。
 
 ---
 
@@ -192,10 +205,76 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 python -m unittest discover -s tests -v
 ```
 
-覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化，以及**最关键的「20 小时硬截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。全部测试不连接 SFTP / MySQL / 大模型。
+覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「20 小时硬截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
 
 ---
 
 ## 10. 兼容性说明
 
 - 阶段一模型提示词要求直接返回 `label_idx`；若模型返回 `reject_reason` 自由文本，本地 `align_label()` 会兜底对齐到 28 类标准标签，无需改模型服务。
+
+---
+
+## 11. 查询 API 融入说明（原独立服务 → 本项目）
+
+### 为什么不是「可不可以」，而是「必须」
+
+改用本地 SQLite 之后，数据库变成 `output/results.db` 这个**文件**，不再有主机、端口和网络协议。原来那个用 SQLAlchemy `AsyncSession` 连远程 MySQL 的独立服务，跨进程尤其跨机器**已经连不上这份数据**。所以两个 `rejectReasonEcho` 接口要么搬进同一个代码库/同一台机器直连文件，要么这项业务就断供。融入是代价最小、也最稳妥的一条路。
+
+### 三条天然对齐的契约（所以搬起来很轻）
+
+| 契约 | 写侧（本项目） | 读侧（原接口） |
+| --- | --- | --- |
+| 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `pro_type, number, text`，按 `date` 过滤 |
+| 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
+| 占比行 | `f"{label:<60} {percent:^40}\n"` | 取行首标签 + 行尾 `xx.xx%` |
+
+也就是说，写侧产物本来就是按读侧的解析格式设计的，不需要做数据迁移或改表。
+
+### 融入时一并收拾的适配点
+
+| # | 原独立服务 | 融入后 | 不处理会怎样 |
+| --- | --- | --- | --- |
+| 1 | LLM 抽日期输出 `YYYY-MM-DD` | `normalize_date()` 统一成 8 位 `YYYYMMDD`，Prompt 的 OutputFormat 也同步改 | **查不到任何数据**（库里 `date` 无横杠） |
+| 2 | `AsyncSession = Depends(get_session)` | `sqlite3` 同步查询 + `asyncio.to_thread`，复用 `Settings.sqlite_path` | 引入第二套 ORM/连接串，与本地文件库冲突 |
+| 3 | `inner_model_api` / `all_prompts_dict` / `json_output_format` | `ModelClient.complete()` / `DATE_EXTRACT_PROMPT` / `parse_model_json()` | 两套模型凭据、两套限流重试 |
+| 4 | 硬编码 5 类 `PRODUCT_TYPE` | 读 `Settings.allowed_business_types`（默认 9 类，`RR_BUSINESS_TYPES` 可配） | 「升档融权益 / 流量包 / 中高端风险修复 / 套餐升档」在 EchoOne 里永远查不到 |
+| 5 | `split(" ")[0]` 取标签、重复标签 `+= 0.0` | 行尾百分比正则取标签 + 真实累加 | 标签含空格被截断、重复标签占比被静默丢弃 |
+| 6 | `number2percent` 全零时 `total=0` | 返回 `{}` | ZeroDivisionError |
+| 7 | `percent2number` 用 `int()` 截断 | 改 `round()` | 长尾标签累计误差放大 |
+| 8 | 无并发控制、库内数据无过期 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 | 调度与查询互相阻塞、`results.db` 无限增长 |
+| 9 | 启动需全套外部凭据 | `--serve` 只校验 3 项 `RR_MODEL_*` | 纯查询服务被逼着填 SFTP 密码 |
+
+请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议**全部保持原样**，前端不用改。
+
+### 运行
+
+```bash
+pip install -e ".[web]"                              # 或 pip install -r requirements-web.txt
+python -m reject_reason --serve --host 0.0.0.0 --port 8000
+
+curl -N -X POST http://localhost:8000/api/rejectReasonEchoAll \
+  -H 'Content-Type: application/json' \
+  -d '{"user_query": "帮我查下昨天的营销复盘分析报告"}'
+
+curl -N -X POST http://localhost:8000/api/rejectReasonEchoOne \
+  -H 'Content-Type: application/json' \
+  -d '{"user_query": "查一下 2026-12-01 流量包的复盘"}'
+
+curl http://localhost:8000/api/health              # 查库路径、行数、业务白名单
+```
+
+调度仍按原方式常驻（`python -m reject_reason`）；两个进程共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响。
+
+> 备选：若不想搬代码，也可以让原服务与本项目部署在**同一台机器**、把它的连接层改成直连同一个 SQLite 文件；但只要还有跨机访问需求，本地文件库就不适用，需要换回网络型数据库或加一层 API。
+
+### 已知口径限制
+
+- **EchoAll 是近似值**：库里只存了每个业务的占比，没有 WA0233 明细行。全量查询是用各业务 `number` 把占比还原成条数、累加后再算总体占比，两次取整会有累计误差，长尾标签更明显。
+- **EchoOne 是精确值**：直接用库里存的该业务百分比，不经二次换算。
+- 要拿到真正精确的全量占比，需要把明细落库（或给 `ABtext` 加一列存原始 Counter），这会改变写侧契约，当前未做。
+- 日期由 LLM 从自然语言中抽取，解析失败会流式返回「请指定查询日期」；接口也接受在 `user_query` 里直接写明日期。
+
+### 数据生命周期
+
+`results.db` 不匹配 `WA0233/WA0235/stage1_` 的文件名正则，原来的文件级清理碰不到它。现在 `RetentionPolicy` 会额外按库内 `date < cutoff` 删除过期行，`--cleanup-only` 与 `RR_RETENTION_DRY_RUN=true` 同样生效，统计里多一项 `local_sqlite`。

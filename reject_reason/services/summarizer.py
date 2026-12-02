@@ -1,4 +1,4 @@
-"""阶段二：按业务类型统计拒绝原因占比 → LLM 优化建议 → WA0235 + MySQL。
+"""阶段二：按业务类型统计拒绝原因占比 → LLM 优化建议 → WA0235 + 本地 SQLite。
 
 - 分段建议与分层归纳全在内存完成；
 - 标准库 ``csv`` + ``Counter`` 流式统计；
@@ -25,7 +25,7 @@ from .token_budget import pack_by_budget, request_budget
 
 if TYPE_CHECKING:
     from ..infra.model_client import ModelClient
-    from ..infra.mysql_repository import ResultRepository
+    from ..infra.sqlite_repository import ResultRepository
 
 logger = logging.getLogger(__name__)
 

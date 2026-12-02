@@ -40,14 +40,6 @@ def estimate_tokens(
     return math.ceil(chars * tokens_per_char) + max(0, reserve_output_tokens)
 
 
-@dataclass(frozen=True)
-class Ticket:
-    """一次预约的凭据，完成后用它按真实用量结算。"""
-
-    id: int
-    reserved: int
-
-
 @dataclass
 class _Entry:
     id: int
@@ -102,8 +94,8 @@ class TPMLimiter:
         self._order.append(entry.id)
         return entry
 
-    async def acquire(self, tokens: int) -> Ticket:
-        """预约额度；不足时按需等待，返回结算凭据。"""
+    async def acquire(self, tokens: int) -> int:
+        """预约额度；不足时按需等待，返回结算凭据（预约条目 id）。"""
         want = max(1, math.ceil(tokens))
         if want > self.effective_limit:
             logger.warning(
@@ -118,8 +110,7 @@ class TPMLimiter:
                 self._purge(now)
                 used = self._used()
                 if used + want <= self.effective_limit:
-                    entry = self._append(now, want)
-                    return Ticket(entry.id, want)
+                    return self._append(now, want).id
                 if not self._order:
                     # 已封顶仍走到这里说明配置异常，快速失败而不是死循环
                     raise RuntimeError("TPM 窗口状态异常：无过期条目却无法预约")
@@ -133,13 +124,13 @@ class TPMLimiter:
                 )
                 await self._sleep(wait)
 
-    async def settle(self, ticket: Ticket, actual_tokens: Optional[int]) -> None:
+    async def settle(self, ticket_id: int, actual_tokens: Optional[int]) -> None:
         """按真实用量结算；None 表示拿不到 usage，保留保守预估。"""
         if actual_tokens is None:
             return
         actual = max(0, math.ceil(actual_tokens))
         async with self._lock:
-            entry = self._entries.get(ticket.id)
+            entry = self._entries.get(ticket_id)
             if entry is None:
                 return  # 已滑出窗口，无需结算
             if actual != entry.tokens:
@@ -154,14 +145,3 @@ class TPMLimiter:
             self._purge(now)
             self._append(now, extra)
             logger.debug("TPM 惩罚：额外预约 %d tokens", extra)
-
-    async def stats(self) -> dict:
-        """当前窗口用量（观测 / 测试用）。"""
-        async with self._lock:
-            now = self._clock()
-            self._purge(now)
-            return {
-                "used": self._used(),
-                "limit": self.effective_limit,
-                "pending": len(self._entries),
-            }

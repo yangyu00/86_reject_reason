@@ -1,14 +1,4 @@
-"""业务服务层：阶段一单条分析、阶段二汇总归纳、流程编排、SQLite checkpoint。"""
+"""业务服务层：阶段一单条分析、阶段二汇总归纳、流程编排、SQLite 本地存储。
 
-from .analyzer import DialogueAnalyzer, StageDeadline
-from .checkpoint import Stage1Checkpoint
-from .pipeline import Pipeline
-from .summarizer import BusinessSummarizer
-
-__all__ = [
-    "DialogueAnalyzer",
-    "StageDeadline",
-    "Stage1Checkpoint",
-    "BusinessSummarizer",
-    "Pipeline",
-]
+按需从具体模块导入；此处不做 eager 导入，避免加载业务层时连带引入全部基础设施依赖。
+"""

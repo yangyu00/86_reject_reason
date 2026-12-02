@@ -1,7 +1,7 @@
 """核心回归：20 小时硬截止 → 部分交付 WA0233 → 回传 → 阶段二仍执行 → 入库 + 回传 WA0235。
 
 用「极短 deadline + 每条有延迟的假客户端」离线模拟 10 万条跑不完的情形，
-不连接 SFTP / MySQL / 大模型。
+不连接 SFTP / 外部数据库服务 / 大模型。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from reject_reason.services.analyzer import DialogueAnalyzer
 from reject_reason.services.pipeline import Pipeline
@@ -22,28 +23,34 @@ TOTAL_ROWS = 20
 
 
 class FakeClient:
-    """同时满足阶段一（batch 单条）与阶段二（batch 多条）的假模型客户端。"""
+    """实现与 ModelClient 相同的 complete_checked / batch 协议。"""
 
     def __init__(self, delay: float = 0.0):
         self.delay = delay
         self.calls: list[tuple[str, int]] = []
 
+    @staticmethod
+    def _text(prompt_name: str) -> str:
+        if prompt_name == "AB_rejection_reason":
+            return json.dumps(
+                {"label_idx": 1, "analytical_process": "客户未表达明确拒绝理由"},
+                ensure_ascii=False,
+            )
+        return "### 综合优化建议\n- 优化话术\n- 优化客群匹配"
+
+    async def complete_checked(self, prompt, user_content, *, validate=None):
+        self.calls.append((prompt.name, 1))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        text = self._text(prompt.name)
+        ok = bool(text.strip()) and (validate(text) if validate else True)
+        return SimpleNamespace(ok=ok, text=text, error="" if ok else "格式不合规")
+
     async def batch(self, prompt, contents):
         self.calls.append((prompt.name, len(contents)))
-        output = []
-        for _ in contents:
-            if self.delay:
-                await asyncio.sleep(self.delay)
-            if prompt.name == "AB_rejection_reason":
-                output.append(
-                    json.dumps(
-                        {"label_idx": 1, "analytical_process": "客户未表达明确拒绝理由"},
-                        ensure_ascii=False,
-                    )
-                )
-            else:
-                output.append("### 综合优化建议\n- 优化话术\n- 优化客群匹配")
-        return output
+        if self.delay and contents:
+            await asyncio.sleep(self.delay * len(contents))
+        return [self._text(prompt.name) for _ in contents]
 
     def reason_calls(self) -> int:
         return sum(count for name, count in self.calls if name == "AB_rejection_reason")

@@ -8,3 +8,5 @@ inbox/
 output/
 *.log
 *.db
+
+docker_image/

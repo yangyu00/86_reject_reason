@@ -96,14 +96,6 @@ class Stage1Checkpoint:
         sql += " ORDER BY row_no"
         return [row[0] for row in self._db.execute(sql, params)]
 
-    def counts(self) -> dict[str, int]:
-        result = {"done": 0, "failed": 0}
-        for status, count in self._db.execute(
-            "SELECT status, COUNT(*) FROM stage1_rows GROUP BY status"
-        ):
-            result[status] = count
-        return result
-
     def iter_done_rows(self) -> Iterator[tuple[int, tuple]]:
         cursor = self._db.execute(
             "SELECT row_no, payload FROM stage1_rows WHERE status='done' ORDER BY row_no"

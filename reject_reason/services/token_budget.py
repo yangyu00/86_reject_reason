@@ -89,36 +89,23 @@ def pack_by_budget(
     *,
     render: Callable[[T], str],
     budget: TokenBudget,
-    truncate: Callable[[T, int], T] | None = None,
 ) -> Iterator[list[T]]:
     """贪心装桶，顺序不变、惰性消费（不会把整个输入序列读进内存）。
 
-    单条超预算时：先按字符比例截断并告警；仍超预算则单独成桶，
-    避免「一条撑爆整批」把后续请求全部拖垮。
+    单条超预算时单独成桶，避免「一条撑爆整批」把后续请求全部拖垮。
     """
     limit = budget.usable
     current: list[T] = []
     used = 0
     for item in items:
-        text = render(item)
-        cost = budget.cost(text)
+        cost = budget.cost(render(item))
         if cost > limit:
-            if truncate is not None:
-                max_chars = max(64, int(limit / max(budget.tokens_per_char, 0.01)))
-                item = truncate(item, max_chars)
-                text = render(item)
-                cost = budget.cost(text)
-                logger.warning(
-                    "单条提示词超出预算，已截断到 %d 字符（当前 %d tokens / 上限 %d）",
-                    max_chars, cost, limit,
-                )
-            if cost > limit:
-                logger.warning("单条提示词 %d tokens 超过预算 %d，单独成桶", cost, limit)
-                if current:
-                    yield current
-                    current, used = [], 0
-                yield [item]
-                continue
+            logger.warning("单条提示词 %d tokens 超过预算 %d，单独成桶", cost, limit)
+            if current:
+                yield current
+                current, used = [], 0
+            yield [item]
+            continue
         if budget.max_items > 0 and len(current) >= budget.max_items:
             yield current
             current, used = [], 0

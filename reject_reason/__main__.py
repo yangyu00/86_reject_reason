@@ -1,4 +1,4 @@
-"""入口：python -m reject_reason [--once YYYYMMDD000000] [--cleanup-only] [--log-level INFO]
+"""入口：python -m reject_reason [--once YYYYMMDD000000] [--serve] [--cleanup-only]
 
 启动时自动读取项目根目录的 .env；已存在的进程环境变量优先，不被覆盖。
 """
@@ -12,7 +12,7 @@ import sys
 
 from .dotenv import apply_env_file
 from .infra.model_client import ModelClient
-from .infra.mysql_repository import ResultRepository
+from .infra.sqlite_repository import ResultRepository
 from .infra.retention import RetentionPolicy
 from .infra.sftp_client import SftpGateway
 from .logging_conf import configure_logging
@@ -31,9 +31,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="立即跑一次分析（输入需已在 inbox/，或由 SFTP 自动拉取）",
     )
     parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="启动查询 API 服务（rejectReasonEchoAll / One），需装可选依赖 [web]",
+    )
+    parser.add_argument("--host", default="0.0.0.0", help="--serve 监听地址，默认 0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000, help="--serve 监听端口，默认 8000")
+    parser.add_argument(
         "--cleanup-only",
         action="store_true",
-        help="只执行一次保留期清理（本地 + 远端），不跑分析与回传",
+        help="只执行一次保留期清理（本地 + 远端 + 汇总库），不跑分析与回传",
     )
     parser.add_argument("--log-level", default="INFO", help="日志级别，默认 INFO")
     parser.add_argument(
@@ -44,7 +51,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-env-file", action="store_true",
         help="完全忽略 .env，只使用进程环境变量",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.serve and (args.once or args.cleanup_only):
+        parser.error("--serve 不能与 --once / --cleanup-only 同时使用")
+    return args
 
 
 def build_pipeline(
@@ -54,12 +64,26 @@ def build_pipeline(
         settings=settings,
         client=client,
         sftp=sftp or SftpGateway(settings),
-        repository=ResultRepository(settings.mysql),
+        repository=ResultRepository(settings.sqlite_path),
     )
 
 
-async def run(settings: Settings, once: str | None, cleanup_only: bool = False) -> None:
+async def run(
+    settings: Settings,
+    once: str | None,
+    cleanup_only: bool = False,
+    serve: bool = False,
+    host: str = "0.0.0.0",
+    port: int = 8000,
+) -> None:
     settings.ensure_directories()
+
+    if serve:
+        from .web import serve_api
+
+        await serve_api(settings, host, port)
+        return
+
     sftp = SftpGateway(settings)
     cleanup = RetentionPolicy(settings, sftp)
 
@@ -94,11 +118,28 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = Settings.from_env()
-        settings.validate(strict=not args.cleanup_only)
+        # 查询 API 只读本地库 + 调模型抽日期，不需要 SFTP 凭据
+        settings.validate(
+            strict=not args.cleanup_only,
+            require_sftp=not args.serve,
+        )
     except ConfigurationError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
-    asyncio.run(run(settings, args.once if not args.cleanup_only else None, args.cleanup_only))
+    try:
+        asyncio.run(
+            run(
+                settings,
+                args.once if not args.cleanup_only else None,
+                args.cleanup_only,
+                args.serve,
+                args.host,
+                args.port,
+            )
+        )
+    except RuntimeError as exc:
+        print(f"启动失败: {exc}", file=sys.stderr)
+        return 3
     return 0
 
 

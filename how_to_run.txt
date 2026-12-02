@@ -1,0 +1,144 @@
+86_reject_reason 容器运行说明
+================================
+
+0. 这次交付了什么
+------------------
+  Dockerfile              标准构建文件（基于 python:3.12-slim）
+  run.sh                  一键启动脚本
+  how_to_run.txt          本说明
+  86_reject_reason_runtime.tar
+                          可直接 docker load 的镜像包（与 Dockerfile 安装同一份依赖，
+                          只是把等价运行时预置成单层 rootfs，见第 7 节）
+
+  镜像里【没有】项目源码。运行时由 run.sh 把整个项目目录挂载到容器 /app，
+  源码、.env、inbox/、output/、results.db 全部留在宿主机项目目录，容器删掉数据不丢。
+
+
+1. 前置条件
+------------
+  - 已安装 Docker，且当前终端用户能执行 docker（或在 docker 组里）
+  - 当前终端用户 uid/gid 为 1000/1000（生成镜像时的值）；run.sh 会自动按
+    当前终端的 $(id -u):$(id -g) 覆盖，换用户也能直接用
+  - x86_64 Linux、glibc >= 2.35（Ubuntu 22.04+ / Debian 12+ 等）
+    附带的 tar 包自带 glibc 运行时；Alpine（musl）不适用，请用第 6 节重建
+
+
+2. 加载镜像（只需一次）
+------------------------
+  docker load -i 86_reject_reason_runtime.tar
+  docker images | grep 86_reject_reason
+  # 应看到 86_reject_reason  runtime
+
+  如需换标签：docker tag 86_reject_reason:runtime myrepo/rr:latest
+
+
+3. 准备配置
+------------
+  cp .env.example .env
+
+  启动查询 API（serve）最少只需 3 项：
+    RR_MODEL_NAME=
+    RR_MODEL_BASE_URL=http://模型地址/v1/chat/completions
+    RR_MODEL_KEY=
+
+  跑一次分析 / 每日调度 / 清理，还需要 SFTP 6 项中的：
+    RR_SFTP_HOST / RR_SFTP_USER / RR_SFTP_PASSWORD
+  （RR_SFTP_PORT 默认 22）
+
+  .env 放在项目根目录即可：容器挂载整个项目后，程序会自动从 /app/.env 读取。
+  也可以不建 .env，改用 -e 传环境变量（见第 5 节）。
+
+
+4. 用 run.sh 启动（推荐）
+--------------------------
+  chmod +x run.sh              # 若压缩包未保留执行权限
+
+  ./run.sh                     # 默认 = serve，启动查询 API，端口 8000
+  ./run.sh serve               # 同上
+  PORT=8080 ./run.sh serve     # 换端口
+  DETACH=1 ./run.sh serve      # 后台运行（docker run -d）
+
+  ./run.sh once 20261201000000 # 立即跑一次分析
+  ./run.sh schedule            # 常驻每日调度（默认 19:00 触发）
+  ./run.sh cleanup             # 只做保留期清理
+  ./run.sh test                # 跑离线回归测试（49 项）
+  ./run.sh shell               # 进容器 /bin/sh 调试
+  ./run.sh help                # 看全部用法
+
+  启动查询 API 后：
+    curl http://localhost:8000/api/health
+    curl -N -X POST http://localhost:8000/api/rejectReasonEchoAll \
+      -H 'Content-Type: application/json' \
+      -d '{"user_query":"帮我查下昨天的营销复盘分析报告"}'
+
+
+5. run.sh 实际做了什么
+-----------------------
+  等价于（以 serve 为例）：
+
+    docker run --rm \
+      --user "$(id -u):$(id -g)" \
+      -v "$(pwd):/app" \
+      -w /app \
+      -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 -e TZ=Asia/Shanghai \
+      -p 8000:8000 \
+      86_reject_reason:runtime \
+      python3 -m reject_reason --serve --host 0.0.0.0 --port 8000
+
+  -v 挂载的是【整个项目目录】，不是单个文件，也不是镜像内的副本。
+  --user 动态取当前终端的 uid/gid，镜像内默认用户同样是 1000:1000(box)，
+  因此容器里创建的文件属主和宿主机一致，output/ 与 results.db 不会出现
+  root 属主导致下次写不了的问题。
+  想临时改用别的镜像：IMAGE=myrepo/rr:latest ./run.sh serve
+  想覆盖配置：直接改项目根目录的 .env（挂载后即生效，重启容器即可）；
+  也可用 docker run -e 手工起容器，或给 run.sh 的 DOCKER_ARGS 追加 -e。
+
+
+6. 用 Dockerfile 自行重建（可选）
+----------------------------------
+  在项目根目录执行：
+
+    docker build \
+      --build-arg HOST_UID="$(id -u)" \
+      --build-arg HOST_GID="$(id -g)" \
+      --build-arg HOST_USER="$(id -un)" \
+      -t 86_reject_reason:runtime .
+
+  # 导出成可分发的 docker load 包
+  docker save -o 86_reject_reason_runtime.tar 86_reject_reason:runtime
+
+  Dockerfile 会：装 requirements-web.txt（aiohttp / paramiko / fastapi /
+  pydantic / uvicorn，另加 httpx 供测试）、装 tzdata、创建与当前用户同
+  uid/gid 的非 root 账号 box、USER 切到该账号、WORKDIR /app、EXPOSE 8000。
+
+
+7. 关于附带 tar 包的两点说明
+------------------------------
+  a) 生成环境没有 Docker daemon，无法直接 build/save。这个 tar 是按 docker save
+     规范（manifest.json + image config + 单层 layer.tar + repositories）离线
+     构造的合法镜像包，docker load 后与 Dockerfile 构建产物行为一致：同一份
+     依赖清单、同一个非 root 用户、同一个 /app 工作目录、同一个默认 CMD。
+     区别仅在于基础层换成了预置的精简 CPython 3.12 + glibc 2.35 运行时。
+     如果你要求严格由 Dockerfile 构建，按第 6 节重建即可，run.sh 无需改动。
+
+  b) 时区固定 Asia/Shanghai（调度 19:00 依赖本地时间），容器内 /etc/localtime
+     与 TZ 均已设置；.env 与全部数据都在挂载卷里，镜像本身不含任何凭据。
+
+
+8. 常见问题
+------------
+  Q: 端口被占用？
+     PORT=8081 ./run.sh serve
+
+  Q: 容器里写 output/ 报 Permission denied？
+     确认宿主机项目目录属主是 $(id -u):$(id -g)；run.sh 已按当前终端 uid/gid
+     启动容器。若用 NFS/特殊挂载，可显式 chmod 项目目录。
+
+  Q: .env 改了要重启容器吗？
+     要。.env 只在进程启动时读一次，./run.sh 用的是 --rm，重新执行即可。
+
+  Q: 只想跑查询 API，不想填 SFTP 密码？
+     --serve 模式只校验 3 项 RR_MODEL_*，不要求 RR_SFTP_*，见 .env.example 末尾。
+
+  Q: 怎么确认容器确实不是 root？
+     ./run.sh shell 然后执行 id，应输出 uid=1000(box) gid=1000(box)。

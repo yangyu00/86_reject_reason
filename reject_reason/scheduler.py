@@ -53,8 +53,7 @@ class DailyScheduler:
         from .infra.retention import RetentionPolicy
 
         try:
-            sftp = getattr(self.pipeline, "sftp", None)
-            RetentionPolicy(self.settings, sftp).cleanup()
+            RetentionPolicy(self.settings, self.pipeline.sftp).cleanup()
         except Exception:
             logger.exception("保留期清理失败")
 

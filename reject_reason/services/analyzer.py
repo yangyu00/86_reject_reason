@@ -125,10 +125,10 @@ class DialogueAnalyzer:
             user_text=self._clip(item.record.user_text, limit),
         )
 
-    def _batches(self, items: Iterable[_WorkItem], legacy_size: int) -> Iterator[list[_WorkItem]]:
-        max_items = self.settings.max_items(legacy_size)
+    def _batches(self, items: Iterable[_WorkItem], chunk_size: int) -> Iterator[list[_WorkItem]]:
+        max_items = self.settings.max_items(chunk_size)
         if not self.settings.dynamic_chunking:
-            yield from batched(iter(items), legacy_size or max_items or 12)
+            yield from batched(iter(items), chunk_size or max_items or 12)
             return
         budget = replace(batch_budget(self.settings.model), max_items=max_items)
         estimate = lambda item: REJECTION_REASON_PROMPT.system + self._render(item)
@@ -136,15 +136,10 @@ class DialogueAnalyzer:
 
     # ---- 单条调用（受硬截止约束） ----
     async def _call_one(self, content: str, validate: Callable[[str], bool]) -> _ModelOutcome:
-        checked = getattr(self.client, "complete_checked", None)
-        if checked is not None:
-            result = await checked(REJECTION_REASON_PROMPT, content, validate=validate)
-            return _ModelOutcome(bool(result.ok), getattr(result, "text", ""), getattr(result, "error", ""))
-        # 兼容只实现 batch() 的轻量客户端（离线测试常用）
-        texts = await self.client.batch(REJECTION_REASON_PROMPT, [content])
-        text = texts[0] if texts else ""
-        ok = bool(text.strip()) and validate(text)
-        return _ModelOutcome(ok, text, "" if ok else "模型返回空内容或格式不合规")
+        result = await self.client.complete_checked(
+            REJECTION_REASON_PROMPT, content, validate=validate
+        )
+        return _ModelOutcome(bool(result.ok), result.text, result.error)
 
     async def _analyse_one(
         self, item: _WorkItem, deadline: StageDeadline

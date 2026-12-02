@@ -36,16 +36,6 @@ class SftpSettings:
 
 
 @dataclass(frozen=True)
-class MysqlSettings:
-    host: str = ""
-    port: int = 3306
-    user: str = ""
-    password: str = ""
-    database: str = "reject_reason"
-    charset: str = "utf8mb4"
-
-
-@dataclass(frozen=True)
 class ModelSettings:
     name: str = ""
     base_url: str = ""
@@ -114,8 +104,10 @@ class Settings:
     remote_output_dir: str = "/bassgpfs2/data_reverse/wangsi"
 
     sftp: SftpSettings = field(default_factory=SftpSettings)
-    mysql: MysqlSettings = field(default_factory=MysqlSettings)
     model: ModelSettings = field(default_factory=ModelSettings)
+
+    # 本地 SQLite 汇总库路径；None 表示跟随 local_output_dir/results.db
+    sqlite_db_path: Path | None = None
 
     # ---- 路径工厂 ----
     @staticmethod
@@ -127,6 +119,11 @@ class Settings:
     def state_dir(self) -> Path:
         """阶段一 checkpoint 跟随 output，便于测试用临时目录整体隔离。"""
         return self.local_output_dir / ".state"
+
+    @property
+    def sqlite_path(self) -> Path:
+        """汇总结果本地 SQLite 库；未显式配置时跟随 output，便于临时目录隔离。"""
+        return self.sqlite_db_path or self.local_output_dir / "results.db"
 
     def stage1_limit_seconds(self) -> float:
         return (
@@ -150,9 +147,6 @@ class Settings:
     def csv_path(self, date_str: str) -> Path:
         return self.local_output_dir / self.csv_filename(date_str)
 
-    def remote_csv_path(self, date_str: str) -> str:
-        return f"{self.remote_output_dir.rstrip('/')}/{self.csv_filename(date_str)}"
-
     def txt_filename(self, date_str: str, stamp: str) -> str:
         return f"{self.output_txt_prefix}{self.date_prefix(date_str)}{stamp}.txt"
 
@@ -167,9 +161,9 @@ class Settings:
         self.local_output_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
-    def max_items(self, legacy_size: int) -> int:
-        """旧分块尺寸与全局上限取较小正数；都为 0 表示不按条数硬限。"""
-        candidates = [value for value in (legacy_size, self.max_items_per_chunk) if value and value > 0]
+    def max_items(self, chunk_size: int) -> int:
+        """分块尺寸与全局上限取较小正数；都为 0 表示不按条数硬限。"""
+        candidates = [value for value in (chunk_size, self.max_items_per_chunk) if value and value > 0]
         return min(candidates) if candidates else 0
 
     # ---- 构造与校验 ----
@@ -202,6 +196,13 @@ class Settings:
         )
         raw_input_dir = text("RR_LOCAL_INPUT_DIR")
         input_dir = Path(raw_input_dir) if raw_input_dir else PROJECT_ROOT / "inbox"
+        raw_sqlite_db = text("RR_SQLITE_DB_PATH")
+        if raw_sqlite_db:
+            sqlite_db_path = Path(raw_sqlite_db)
+            if not sqlite_db_path.is_absolute():
+                sqlite_db_path = PROJECT_ROOT / sqlite_db_path
+        else:
+            sqlite_db_path = None
 
         return cls(
             update_hour=integer("RR_UPDATE_HOUR", 19),
@@ -230,13 +231,7 @@ class Settings:
                 username=text("RR_SFTP_USER"),
                 password=text("RR_SFTP_PASSWORD"),
             ),
-            mysql=MysqlSettings(
-                host=text("RR_MYSQL_HOST"),
-                port=integer("RR_MYSQL_PORT", 3306),
-                user=text("RR_MYSQL_USER"),
-                password=text("RR_MYSQL_PASSWORD"),
-                database=text("RR_MYSQL_DB", "reject_reason"),
-            ),
+            sqlite_db_path=sqlite_db_path,
             model=ModelSettings(
                 name=text("RR_MODEL_NAME"),
                 base_url=text("RR_MODEL_BASE_URL"),
@@ -260,20 +255,20 @@ class Settings:
             ),
         )
 
-    def validate(self, strict: bool = True) -> None:
-        """strict=False 用于 --cleanup-only：只校验结构性参数，不要求外部凭据。"""
+    def validate(self, strict: bool = True, require_sftp: bool = True) -> None:
+        """strict=False 用于 --cleanup-only；require_sftp=False 用于 --serve（纯查询只读）。"""
         if strict:
             required = {
-                "RR_SFTP_HOST": self.sftp.host,
-                "RR_SFTP_USER": self.sftp.username,
-                "RR_SFTP_PASSWORD": self.sftp.password,
-                "RR_MYSQL_HOST": self.mysql.host,
-                "RR_MYSQL_USER": self.mysql.user,
-                "RR_MYSQL_PASSWORD": self.mysql.password,
                 "RR_MODEL_NAME": self.model.name,
                 "RR_MODEL_BASE_URL": self.model.base_url,
                 "RR_MODEL_KEY": self.model.api_key,
             }
+            if require_sftp:
+                required.update({
+                    "RR_SFTP_HOST": self.sftp.host,
+                    "RR_SFTP_USER": self.sftp.username,
+                    "RR_SFTP_PASSWORD": self.sftp.password,
+                })
             missing = sorted(name for name, value in required.items() if not value)
             if missing:
                 raise ConfigurationError("缺少必需环境变量：" + ", ".join(missing))

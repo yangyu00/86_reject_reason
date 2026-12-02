@@ -18,7 +18,7 @@ from .summarizer import BusinessSummarizer
 
 if TYPE_CHECKING:
     from ..infra.model_client import ModelClient
-    from ..infra.mysql_repository import ResultRepository
+    from ..infra.sqlite_repository import ResultRepository
     from ..infra.sftp_client import SftpGateway
 
 logger = logging.getLogger(__name__)

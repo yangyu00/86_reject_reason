@@ -78,21 +78,6 @@ class SftpGateway:
             ssh.close()
 
     # ---- 取数 ----
-    def discover_daily_input(self, date_str: str) -> str | None:
-        """返回远端当日待处理文件路径；不存在返回 None。"""
-        settings = self.settings
-        exact = posixpath.basename(settings.remote_input_path(date_str))
-        try:
-            with self._open() as sftp:
-                names = [attr.filename for attr in sftp.listdir_attr(settings.remote_input_dir)]
-        except (IOError, OSError, paramiko.SSHException) as exc:
-            logger.warning("远端输入目录不可读 %s: %s", settings.remote_input_dir, exc)
-            return None
-        chosen = select_daily_input(names, settings.date_prefix(date_str), exact)
-        if chosen is None:
-            return None
-        return posixpath.join(settings.remote_input_dir, chosen)
-
     def fetch_daily(self, date_str: str) -> bool:
         """拉取当日唯一待处理文件到 ``inbox/F09174{date_str}.csv``。"""
         settings = self.settings
@@ -124,9 +109,6 @@ class SftpGateway:
             return False
         # sftp.get 失败时可能留下空文件，必须二次校验大小
         return local_path.exists() and local_path.stat().st_size > 0
-
-    # 兼容旧调用名
-    fetch = fetch_daily
 
     # ---- 回传 ----
     def upload_detail(self, date_str: str) -> int:

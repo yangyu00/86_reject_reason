@@ -1,0 +1,17 @@
+.git
+.gitignore
+.idea
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.tar
+*.zip
+*.db
+*.db-wal
+*.db-shm
+.env
+inbox/
+output/
+build/
+.DS_Store

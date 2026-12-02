@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ..settings import Settings
+from .sqlite_repository import ResultRepository
 
 if TYPE_CHECKING:
     from .sftp_client import SftpGateway
@@ -46,7 +47,7 @@ class RetentionPolicy:
         dry_run = self.settings.retention_dry_run
         stats = {
             "local_input": 0, "local_output": 0, "local_state": 0,
-            "remote_input": 0, "remote_output": 0,
+            "local_sqlite": 0, "remote_input": 0, "remote_output": 0,
         }
 
         areas = (
@@ -73,10 +74,24 @@ class RetentionPolicy:
                 except OSError as exc:
                     logger.warning("保留期清理: 删除 %s 失败: %s", path, exc)
 
+        # 汇总库文件不会匹配上面的文件名正则，需按库内 date 单独清理，避免无限增长
+        try:
+            cutoff_str = cutoff.strftime("%Y%m%d")
+            stats["local_sqlite"] = ResultRepository(
+                self.settings.sqlite_path
+            ).prune(cutoff_str, dry_run)
+            if dry_run:
+                logger.info(
+                    "[dry-run] 将删除 ABtext 中早于 %s 的 %d 行",
+                    cutoff_str, stats["local_sqlite"],
+                )
+            elif stats["local_sqlite"]:
+                logger.info("保留期清理: ABtext 删除 %d 行", stats["local_sqlite"])
+        except Exception:
+            logger.exception("保留期清理: 本地 SQLite 清理失败")
+
         if self.settings.remote_retention_enabled and self.sftp is not None:
-            prune = getattr(self.sftp, "prune_remote", None)
-            if prune is not None:
-                stats.update(prune(cutoff, dry_run))
+            stats.update(self.sftp.prune_remote(cutoff, dry_run))
 
         logger.info(
             "保留期清理完成（保留 %d 天，截止 %s，dry_run=%s）: %s",

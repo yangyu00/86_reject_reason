@@ -4,6 +4,7 @@
 """
 
 from .base import Prompt
+from .date_extract import DATE_EXTRACT_PROMPT
 from .labels import DEFAULT_REASON, LABELS, LABELS_TEXT, align_label, to_label_index
 from .product_opt_part import PRODUCT_OPT_PART_PROMPT
 from .product_opt_sum import PRODUCT_OPT_SUM_PROMPT
@@ -19,4 +20,5 @@ __all__ = [
     "REJECTION_REASON_PROMPT",
     "PRODUCT_OPT_PART_PROMPT",
     "PRODUCT_OPT_SUM_PROMPT",
+    "DATE_EXTRACT_PROMPT",
 ]

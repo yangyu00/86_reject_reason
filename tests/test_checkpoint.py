@@ -49,11 +49,10 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(business, set())
         self.assertFalse(self.csv_path.exists())
 
-    def test_failed_then_done_and_counts(self):
+    def test_failed_then_done_state_transitions(self):
         with Stage1Checkpoint(self.db_path) as store:
             store.mark_failed({1: "timeout", 2: "429"})
             self.assertEqual(store.failed_row_nos(), [1, 2])
-            self.assertEqual(store.counts().get("failed"), 2)
             store.mark_done({1: row(1)})
             self.assertEqual(store.done_row_nos(), {1})
             self.assertEqual(store.failed_row_nos(), [2])

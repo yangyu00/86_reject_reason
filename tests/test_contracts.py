@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -72,7 +71,7 @@ class Wa0233ContractTest(unittest.TestCase):
         self.assertTrue(all(row[4] for row in out))  # 拒绝原因非空
         self.assertIn("****", out[1][2] + out[2][2])  # 对话已脱敏
 
-    def test_output_dir_is_unchanged_and_input_dir_renamed(self):
+    def test_default_directories(self):
         settings = Settings()
         self.assertEqual(settings.local_output_dir.name, "output")
         self.assertEqual(settings.local_input_dir.name, "inbox")
