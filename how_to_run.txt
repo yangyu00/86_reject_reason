@@ -53,37 +53,51 @@
 --------------------------
   chmod +x run.sh              # 若压缩包未保留执行权限
 
-  ./run.sh                     # 默认 = serve，启动查询 API，端口 8000
-  ./run.sh serve               # 同上
-  PORT=8080 ./run.sh serve     # 换端口
-  DETACH=1 ./run.sh serve      # 后台运行（docker run -d）
+  ./run.sh                     # 默认 = all：server + 常驻每日调度 两个进程，端口 20087
+  ./run.sh all                 # 同上
+  ./run.sh serve               # 只启动查询 API（server）
+  ./run.sh schedule            # 只启动常驻每日调度（默认 19:00 触发）
+
+  RR_SERVER_PORT=8080 ./run.sh  # 换端口（也可用 PORT=8080，或写进 .env）
+  DETACH=1 ./run.sh all         # 后台运行（docker run -d）
 
   ./run.sh once 20261201000000 # 立即跑一次分析
-  ./run.sh schedule            # 常驻每日调度（默认 19:00 触发）
   ./run.sh cleanup             # 只做保留期清理
-  ./run.sh test                # 跑离线回归测试（49 项）
+  ./run.sh test                # 跑离线回归测试
   ./run.sh shell               # 进容器 /bin/sh 调试
   ./run.sh help                # 看全部用法
 
-  启动查询 API 后：
-    curl http://localhost:8000/api/health
-    curl -N -X POST http://localhost:8000/api/rejectReasonEchoAll \
+  端口口径：命令行环境变量 RR_SERVER_PORT / PORT > 项目 .env 中的
+  RR_SERVER_PORT > 默认 20087。run.sh 用解析出的同一个值做 -p 映射并通过
+  -e RR_SERVER_PORT 下发到容器，Python 侧按同一优先级监听，不会错配。
+  也可在 .env 里写 RR_SERVER_PORT=8080，直接 ./run.sh 即生效。
+
+  all 模式在一个容器内起两个独立 python 进程：
+    server    python3 -m reject_reason --serve --host 0.0.0.0 --port <PORT>
+    调度      python3 -m reject_reason
+  父进程负责看护：任一子进程退出或收到 SIGINT/SIGTERM，会联动停止另一个，
+  不会留下孤儿常驻进程；两个进程共享挂载卷里的 output/results.db（WAL）。
+
+  启动后：
+    curl http://localhost:20087/api/health
+    curl -N -X POST http://localhost:20087/api/rejectReasonEchoAll \
       -H 'Content-Type: application/json' \
       -d '{"user_query":"帮我查下昨天的营销复盘分析报告"}'
 
 
 5. run.sh 实际做了什么
 -----------------------
-  等价于（以 serve 为例）：
+  等价于（默认 all，端口取 20087 时）：
 
     docker run --rm \
       --user "$(id -u):$(id -g)" \
       -v "$(pwd):/app" \
       -w /app \
       -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 -e TZ=Asia/Shanghai \
-      -p 8000:8000 \
+      -e RR_SERVER_PORT=20087 \
+      -p 20087:20087 \
       86_reject_reason:runtime \
-      python3 -m reject_reason --serve --host 0.0.0.0 --port 8000
+      python3 -m reject_reason --all --host 0.0.0.0
 
   -v 挂载的是【整个项目目录】，不是单个文件，也不是镜像内的副本。
   --user 动态取当前终端的 uid/gid，镜像内默认用户同样是 1000:1000(box)，
@@ -109,7 +123,9 @@
 
   Dockerfile 会：装 requirements-web.txt（aiohttp / paramiko / fastapi /
   pydantic / uvicorn，另加 httpx 供测试）、装 tzdata、创建与当前用户同
-  uid/gid 的非 root 账号 box、USER 切到该账号、WORKDIR /app、EXPOSE 8000。
+  uid/gid 的非 root 账号 box、USER 切到该账号、WORKDIR /app、EXPOSE 20087，
+  默认 CMD 为 python3 -m reject_reason --all --host 0.0.0.0（端口由 env 决定，
+  默认 20087，与 EXPOSE 一致）。
 
 
 7. 关于附带 tar 包的两点说明
@@ -128,7 +144,17 @@
 8. 常见问题
 ------------
   Q: 端口被占用？
-     PORT=8081 ./run.sh serve
+     RR_SERVER_PORT=8081 ./run.sh
+     或在 .env 里改 RR_SERVER_PORT=8081 后 ./run.sh
+
+  Q: ./run.sh 默认到底起了几个进程？
+     两个：查询 API（server）与常驻每日调度，各自独立 python 进程，由 --all
+     父进程看护。只想要一个时用 ./run.sh serve 或 ./run.sh schedule。
+
+  Q: 只想跑查询 API，不想填 SFTP 密码？
+     可以：server 子进程只校验 3 项 RR_MODEL_*。但 all 模式下的调度子进程
+     仍需完整凭据，缺了会以退出码 2 退出并联动停止 server；这种场景请用
+     ./run.sh serve（或在 .env 补齐 SFTP 凭据再用 ./run.sh）。
 
   Q: 容器里写 output/ 报 Permission denied？
      确认宿主机项目目录属主是 $(id -u):$(id -g)；run.sh 已按当前终端 uid/gid
@@ -136,9 +162,6 @@
 
   Q: .env 改了要重启容器吗？
      要。.env 只在进程启动时读一次，./run.sh 用的是 --rm，重新执行即可。
-
-  Q: 只想跑查询 API，不想填 SFTP 密码？
-     --serve 模式只校验 3 项 RR_MODEL_*，不要求 RR_SFTP_*，见 .env.example 末尾。
 
   Q: 怎么确认容器确实不是 root？
      ./run.sh shell 然后执行 id，应输出 uid=1000(box) gid=1000(box)。

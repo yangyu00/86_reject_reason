@@ -39,6 +39,8 @@ ENV PYTHONUNBUFFERED=1 \
 # 非 root：与宿主机当前用户同 uid/gid，挂载卷写 output/ 不会有权限问题
 USER ${HOST_UID}:${HOST_GID}
 
-EXPOSE 8000
+# 默认 server 端口 20087；可用 RR_SERVER_PORT / PORT 覆盖（run.sh 会同步做 -p 映射）
+EXPOSE 20087
 
-CMD ["python3", "-m", "reject_reason", "--serve", "--host", "0.0.0.0", "--port", "8000"]
+# 默认同时启动 server 与常驻每日调度两个进程；端口由 --all 父进程按 env 解析
+CMD ["python3", "-m", "reject_reason", "--all", "--host", "0.0.0.0"]

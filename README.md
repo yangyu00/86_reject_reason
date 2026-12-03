@@ -48,6 +48,7 @@
 │   └── .state/stage1_{YYYYMMDD}.db      # 阶段一 checkpoint
 ├── reject_reason/
 │   ├── __main__.py / scheduler.py        # CLI 与每日调度
+│   ├── supervisor.py                     # --all：server + 调度双进程看护
 │   ├── settings.py / models.py           # 配置与数据契约
 │   ├── prompts/                          # Prompt 值对象、28 类标签、本地对齐
 │   ├── infra/                            # 模型 / SFTP / 本地 SQLite / TPM 限流 / 保留期
@@ -218,21 +219,30 @@
 ```bash
 pip install -r requirements.txt            # 或 pip install -e .
 cp .env.example .env && vi .env            # 填 SFTP / 模型凭据（SQLite 无需凭据）
+
+./run.sh                                  # 推荐：server(20087) + 常驻每日调度 两个进程一起起
+RR_SERVER_PORT=8080 ./run.sh              # 端口由 env 配置，默认 20087；也可写进 .env
+./run.sh serve                            # 只起查询 API
+./run.sh schedule                         # 只起每日调度
+
+python -m reject_reason --all             # 不用容器时，等价的双进程启动
 python -m reject_reason                    # 常驻，每日 19:00 触发
 python -m reject_reason --once 20261201000000   # 立即跑一次
 python -m reject_reason --cleanup-only    # 只做保留期清理（本地 + 远端 + 汇总库）
 RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only
 pip install -e ".[web]"                   # 仅查询 API 需要（fastapi / uvicorn / pydantic）
-python -m reject_reason --serve --port 8000   # 起查询 API，只要求 3 项 RR_MODEL_* 凭据
+python -m reject_reason --serve           # 起查询 API，端口默认 20087，只要求 3 项 RR_MODEL_* 凭据
 RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # 演练 60s 截止
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
-另有参数：`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
+另有参数：`--port`（server 端口，优先级 `--port` > `RR_SERVER_PORT` > `PORT` > 默认 `20087`）、`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
+
+`--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
 
 `.env` 由标准库加载，进程里已有的同名环境变量优先；`--once` 与每日调度模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--serve` 只校验 3 项 `RR_MODEL_*`；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
-> 运行约束：Python >= 3.9，单进程 asyncio；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
+> 运行约束：Python >= 3.9，单个业务进程内部为单进程 asyncio（`--all` 模式下 server 与调度是两个独立进程，各自单进程 asyncio）；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
 > 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次，随后休眠到次日触发点。
 
 ---
@@ -251,7 +261,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 目录 | `RR_LOCAL_INPUT_DIR` / `RR_REMOTE_INPUT_DIR` / `RR_REMOTE_OUTPUT_DIR` | `inbox/` / 见模板 / 见模板 |
 | SFTP / 本地 SQLite / 模型 | `RR_SFTP_*` / `RR_SQLITE_DB_PATH` / `RR_MODEL_*` | 见 `.env.example` |
 | 保留期 | `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` |
-| 查询 API（可选） | `--serve` / `--host` / `--port` / `pip install -e ".[web]"` | 不开 / `0.0.0.0` / `8000` |
+| 查询 API / 一键启动 | `--serve` / `--all` / `--host` / `RR_SERVER_PORT`（兼容 `PORT`）/ `pip install -e ".[web]"` | 不开 / `run.sh` 默认开 / `0.0.0.0` / `20087` |
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
 
@@ -280,7 +290,7 @@ python -m unittest discover -s tests -v
 
 覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「20 小时硬截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
 
-成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 49 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 45 项）。`curl http://localhost:8000/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 49 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 45 项）。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
 
 ---
 
@@ -324,20 +334,22 @@ python -m unittest discover -s tests -v
 
 ```bash
 pip install -e ".[web]"                              # 或 pip install -r requirements-web.txt
-python -m reject_reason --serve --host 0.0.0.0 --port 8000
+./run.sh                                            # 默认：server + 常驻每日调度 双进程
+RR_SERVER_PORT=8080 ./run.sh                        # 端口由 env 配置，默认 20087
+python -m reject_reason --serve --host 0.0.0.0     # 只起 server（端口取 env / 默认 20087）
 
-curl -N -X POST http://localhost:8000/api/rejectReasonEchoAll \
+curl -N -X POST http://localhost:20087/api/rejectReasonEchoAll \
   -H 'Content-Type: application/json' \
   -d '{"user_query": "帮我查下昨天的营销复盘分析报告"}'
 
-curl -N -X POST http://localhost:8000/api/rejectReasonEchoOne \
+curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
   -H 'Content-Type: application/json' \
   -d '{"user_query": "查一下 2026-12-01 流量包的复盘"}'
 
-curl http://localhost:8000/api/health              # 查库路径、行数、业务白名单
+curl http://localhost:20087/api/health             # 查库路径、行数、业务白名单
 ```
 
-调度常驻（`python -m reject_reason`）；两个进程共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响。
+`./run.sh`（`python -m reject_reason --all`）同时拉起 server 与常驻每日调度两个独立进程，父进程做联动看护；两者共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务（`./run.sh schedule`）。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响（但 `--all` 的 server 子进程会因此退出）。
 
 > 能力边界：本地文件库不提供跨机网络访问；若有跨机访问需求，需改用网络型数据库或加一层 API。
 
