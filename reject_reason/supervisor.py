@@ -8,8 +8,7 @@
   避免容器里留下孤儿常驻进程；
 - 子进程 stdout / stderr 直接继承父进程，容器日志中两个角色的输出都可见。
 
-两个进程共享同一份 ``output/results.db``（WAL + busy_timeout），与 README 第 11 节
-描述的读侧 / 写侧部署口径一致。
+两个进程共享同一份 ``output/results.db``（WAL + busy_timeout）。
 """
 
 from __future__ import annotations

@@ -22,7 +22,7 @@
 | 回传 | 拆成两次：WA0233 阶段一结束即传；WA0235 阶段二结束再传，失败还会补传 |
 | 远端取数 | 按「当天日期 + 命名契约」发现**当天唯一**待处理文件，精确名优先 |
 | 并发 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流 |
-| 凭据 | `.gitignore` 已忽略 `.env` |
+| 凭据 | `.dockerignore` 已忽略 `.env`；`.gitignore` 未列出 `.env` |
 
 阶段一状态由单一 `output/.state/stage1_YYYYMMDD.db` 持久化：已完成行同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。
 
@@ -34,7 +34,7 @@
 .
 ├── pyproject.toml / requirements.txt     # aiohttp / paramiko（sqlite3 为标准库）
 ├── .env.example                          # 全部可覆盖项占位模板
-├── .gitignore                            # 忽略 .env、inbox、output
+├── .gitignore                            # 忽略 .idea/、inbox/、output/ 等
 ├── README.md
 ├── io_samples/                           # 输入 / 输出对照样例
 │   ├── F0917420261201000000.csv          # 上游：\t 分隔 6 列无表头 TSV
@@ -236,6 +236,8 @@ RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # �
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
+> 容器前置：`./run.sh` 执行 `docker run`，默认镜像名 `86_reject_reason:runtime`（`run.sh` 中 `IMAGE` 的默认值）；仓库提供 `Dockerfile`，但不含可直接 `docker load` 的镜像包，镜像须自行按 `how_to_run.txt` 第 6 节构建或由部署环境提供，否则 `./run.sh` 因镜像不存在而失败。不经容器时，安装 `requirements.txt` 后可直接用上面的 `python -m reject_reason ...` 命令启动。镜像责任人：<待指定>。
+
 另有参数：`--port`（server 端口，优先级 `--port` > `RR_SERVER_PORT` > `PORT` > 默认 `20087`）、`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
 
 `--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
@@ -300,44 +302,37 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 11. 查询 API 融入说明（原独立服务 → 本项目）
-
-### 为什么不是「可不可以」，而是「必须」
+## 11. 查询 API
 
 汇总库是 `output/results.db` 这个本地**文件**，不提供主机、端口和网络协议，因此两个 `rejectReasonEcho` 接口必须与写侧同处一个代码库 / 同一台机器直连该文件。
 
-### 三条天然对齐的契约（所以搬起来很轻）
+### 三条对齐的契约
 
-| 契约 | 写侧（本项目） | 读侧（原接口） |
+| 契约 | 写侧 | 读侧 |
 | --- | --- | --- |
 | 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `pro_type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
 | 占比行 | `f"{label:<60} {percent:^40}\n"` | 取行首标签 + 行尾 `xx.xx%` |
 
-### 融入时一并收拾的适配点
+### 关键实现点
 
-| # | 原独立服务 | 融入后 | 不处理会怎样 |
-| --- | --- | --- | --- |
-| 1 | LLM 抽日期输出 `YYYY-MM-DD` | `normalize_date()` 统一成 8 位 `YYYYMMDD`，Prompt 的 OutputFormat 也同步改 | **查不到任何数据**（库里 `date` 无横杠） |
-| 2 | `AsyncSession = Depends(get_session)` | `sqlite3` 同步查询 + `asyncio.to_thread`，复用 `Settings.sqlite_path` | 引入第二套 ORM/连接串，与本地文件库冲突 |
-| 3 | `inner_model_api` / `all_prompts_dict` / `json_output_format` | `ModelClient.complete()` / `DATE_EXTRACT_PROMPT` / `parse_model_json()` | 两套模型凭据、两套限流重试 |
-| 4 | 硬编码 5 类 `PRODUCT_TYPE` | 读 `Settings.allowed_business_types`（默认 9 类，`RR_BUSINESS_TYPES` 可配） | 「升档融权益 / 流量包 / 中高端风险修复 / 套餐升档」在 EchoOne 里永远查不到 |
-| 5 | `split(" ")[0]` 取标签、重复标签 `+= 0.0` | 行尾百分比正则取标签 + 真实累加 | 标签含空格被截断、重复标签占比被静默丢弃 |
-| 6 | `number2percent` 全零时 `total=0` | 返回 `{}` | ZeroDivisionError |
-| 7 | `percent2number` 用 `int()` 截断 | 改 `round()` | 长尾标签累计误差放大 |
-| 8 | 无并发控制、库内数据无过期 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 | 调度与查询互相阻塞、`results.db` 无限增长 |
-| 9 | 启动需全套外部凭据 | `--serve` 只校验 3 项 `RR_MODEL_*` | 纯查询服务被逼着填 SFTP 密码 |
+| # | 当前实现 |
+| --- | --- |
+| 1 | `normalize_date()` 把抽取日期统一成 8 位 `YYYYMMDD`，Prompt 的 OutputFormat 使用同一格式；库里 `date` 无横杠 |
+| 2 | `sqlite3` 同步查询 + `asyncio.to_thread`，复用 `Settings.sqlite_path` |
+| 3 | `ModelClient.complete()` / `DATE_EXTRACT_PROMPT` / `parse_model_json()` |
+| 4 | 业务类型读 `Settings.allowed_business_types`（默认 9 类，`RR_BUSINESS_TYPES` 可配） |
+| 5 | 行尾百分比正则取标签 + 真实累加 |
+| 6 | 全零时返回 `{}`，不触发除零 |
+| 7 | `percent2number` 用 `round()`，不用 `int()` 截断 |
+| 8 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 |
+| 9 | `--serve` 只校验 3 项 `RR_MODEL_*` |
 
 请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议。
 
 ### 运行
 
 ```bash
-pip install -e ".[web]"                              # 或 pip install -r requirements-web.txt
-./run.sh                                            # 默认：server + 常驻每日调度 双进程
-RR_SERVER_PORT=8080 ./run.sh                        # 端口由 env 配置，默认 20087
-python -m reject_reason --serve --host 0.0.0.0     # 只起 server（端口取 env / 默认 20087）
-
 curl -N -X POST http://localhost:20087/api/rejectReasonEchoAll \
   -H 'Content-Type: application/json' \
   -d '{"user_query": "帮我查下昨天的营销复盘分析报告"}'
@@ -345,11 +340,9 @@ curl -N -X POST http://localhost:20087/api/rejectReasonEchoAll \
 curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
   -H 'Content-Type: application/json' \
   -d '{"user_query": "查一下 2026-12-01 流量包的复盘"}'
-
-curl http://localhost:20087/api/health             # 查库路径、行数、业务白名单
 ```
 
-`./run.sh`（`python -m reject_reason --all`）同时拉起 server 与常驻每日调度两个独立进程，父进程做联动看护；两者共享同一个 `results.db`，WAL + `busy_timeout=30s` 保证读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务（`./run.sh schedule`）。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响（但 `--all` 的 server 子进程会因此退出）。
+`WAL + busy_timeout=30s` 保证 server 与调度两个进程共享同一个 `results.db` 时读写不互相阻塞。也可以只起 `--serve`、把调度交给外部定时任务（`./run.sh schedule`）。FastAPI/uvicorn 是**可选**依赖，不装它们时 `--once` / 调度 / `--cleanup-only` 完全不受影响（但 `--all` 的 server 子进程会因此退出）。
 
 > 能力边界：本地文件库不提供跨机网络访问；若有跨机访问需求，需改用网络型数据库或加一层 API。
 
@@ -362,4 +355,4 @@ curl http://localhost:20087/api/health             # 查库路径、行数、业
 
 ### 数据生命周期
 
-`results.db` 不匹配 `WA0233/WA0235/stage1_` 的文件名正则，原来的文件级清理碰不到它。现在 `RetentionPolicy` 会额外按库内 `date < cutoff` 删除过期行，`--cleanup-only` 与 `RR_RETENTION_DRY_RUN=true` 同样生效，统计里多一项 `local_sqlite`。
+`results.db` 不匹配 `WA0233/WA0235/stage1_` 的文件名正则，文件级清理不覆盖它；`RetentionPolicy` 按库内 `date < cutoff` 删除过期行，`--cleanup-only` 与 `RR_RETENTION_DRY_RUN=true` 同样生效，统计里多一项 `local_sqlite`。

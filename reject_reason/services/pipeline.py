@@ -55,7 +55,7 @@ class Pipeline:
         # 1) 阶段一：内含 20 小时硬截止，超时返回部分结果而非抛异常
         outcome = await DialogueAnalyzer(self.client, self.settings).run(date_str)
 
-        # 2) 阶段一产物立即回传（用户明确要求：先生成 WA0233 并回传）
+        # 2) 阶段一产物立即回传
         detail_uploaded = await self._safe(
             lambda: self.sftp.upload_detail(date_str), "WA0233 回传"
         )
