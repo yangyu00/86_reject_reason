@@ -153,6 +153,7 @@ fi
 
 DOCKER_ARGS=(
     --rm
+    --name 86_reject_reason
     --user "${HOST_UID}:${HOST_GID}"
     -v "${PROJECT_ROOT}:/app"
     -w /app
