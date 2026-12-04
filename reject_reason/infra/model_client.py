@@ -2,11 +2,15 @@
 
 ``max_concurrency`` 信号量让阶段一在 10 万条量级下不会一次性创建海量并发请求；
 TPM 限流负责额度，信号量只负责同时在途数量。
+
+排障说明：所有失败路径都会带上「模型原始返回体片段」，且号码脱敏、压成单行，
+便于直接定位协议不符 / 鉴权被拒 / 输出格式不符，而不必再抓包或改业务代码。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 from dataclasses import dataclass, field
@@ -16,9 +20,20 @@ import aiohttp
 
 from ..prompts import Prompt
 from ..settings import ModelSettings
+from ..utils.text import mask_phone_numbers, parse_model_json
 from .rate_limiter import TPMLimiter, estimate_tokens
 
 logger = logging.getLogger(__name__)
+
+# 失败日志里最多保留的原文字符数：够看清返回格式，又不把整段对话刷进日志文件。
+# 想看更完整的原始返回，把这个值调大即可，无需改动其它逻辑。
+MAX_LOG_CHARS = 1200
+
+
+def _excerpt(text: object) -> str:
+    """日志用原文片段：截断 → 号码脱敏 → repr 压成单行，避免多行刷屏与日志注入。"""
+    snippet = str(text)[:MAX_LOG_CHARS]
+    return repr(mask_phone_numbers(snippet))
 
 
 class RetryableModelError(RuntimeError):
@@ -99,6 +114,8 @@ class ModelClient:
         }
 
         async with self._semaphore():
+            # 最近一次响应体片段：重试耗尽时一并打印，避免「只看到异常名」。
+            last_body = ""
             for attempt in range(self.settings.max_retries + 1):
                 ticket = await self.limiter.acquire(estimated)
                 try:
@@ -106,10 +123,20 @@ class ModelClient:
                     async with session.post(
                         self.settings.base_url, json=payload, headers=headers
                     ) as response:
+                        raw = await response.text()
+                        body = _excerpt(raw)
+                        last_body = body
+
                         if response.status == 429:
+                            logger.warning(
+                                "[%s] 429 触发，响应体=%s", prompt.name, body
+                            )
                             if attempt >= self.settings.max_429_retries:
                                 await self.limiter.settle(ticket, 0)
-                                logger.warning("[%s] 429 重试耗尽，判定为失败", prompt.name)
+                                logger.warning(
+                                    "[%s] 429 重试耗尽，判定为失败；响应体=%s",
+                                    prompt.name, body,
+                                )
                                 return ModelResult(False, "", "429 重试耗尽")
                             retry_after = response.headers.get("Retry-After")
                             if retry_after and retry_after.strip().isdigit():
@@ -125,13 +152,70 @@ class ModelClient:
                             await asyncio.sleep(min(delay, 300.0))
                             continue
                         if response.status >= 500:
+                            logger.warning(
+                                "[%s] 模型服务端错误 status=%s model=%s body=%s",
+                                prompt.name, response.status, self.settings.name, body,
+                            )
                             raise RetryableModelError(f"服务端返回 {response.status}")
+                        if response.status >= 400:
+                            # 4xx 常是「200 之外的鉴权/模型名/路径错误」，
+                            # raise_for_status() 的异常文本不含 body，这里补上。
+                            logger.warning(
+                                "[%s] 模型接口拒绝请求 status=%s model=%s body=%s",
+                                prompt.name, response.status, self.settings.name, body,
+                            )
                         response.raise_for_status()
-                        data = await response.json()
-                    content = data["choices"][0]["message"]["content"] or ""
+                        try:
+                            data = json.loads(raw)
+                        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                            logger.warning(
+                                "[%s] 响应体不是合法 JSON: %s body=%s",
+                                prompt.name, exc, body,
+                            )
+                            raise RetryableModelError(
+                                f"响应体不是合法 JSON: {exc}"
+                            ) from exc
+
+                    # ---- 响应结构校验：失败也带原文，一眼定位协议 / 格式问题 ----
+                    if not isinstance(data, dict):
+                        logger.warning(
+                            "[%s] 响应 JSON 顶层不是对象: type=%s body=%s",
+                            prompt.name, type(data).__name__, body,
+                        )
+                        raise RetryableModelError("响应 JSON 顶层不是对象")
+                    choices = data.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        logger.warning(
+                            "[%s] 响应缺少有效 choices: keys=%s body=%s",
+                            prompt.name, sorted(data.keys()), body,
+                        )
+                        raise RetryableModelError("响应缺少有效 choices")
+                    try:
+                        content = choices[0]["message"]["content"] or ""
+                    except (KeyError, IndexError, TypeError) as exc:
+                        logger.warning(
+                            "[%s] choices 结构异常: %s body=%s",
+                            prompt.name, exc, body,
+                        )
+                        raise RetryableModelError(f"choices 结构异常: {exc}") from exc
+
                     if not content.strip():
+                        logger.warning(
+                            "[%s] 模型返回空内容: raw=%s",
+                            prompt.name, _excerpt(content),
+                        )
                         raise RetryableModelError("模型返回空内容")
                     if validate is not None and not validate(content):
+                        # 同时给出「解析结果」与「原文」：
+                        # parsed_keys=[] 说明 JSON 没解析出来；有键但不匹配说明字段名不对。
+                        parsed = parse_model_json(content)
+                        logger.warning(
+                            "[%s] 模型返回内容不符合格式约定: model=%s "
+                            "parsed_keys=%s parsed=%s raw=%s",
+                            prompt.name, self.settings.name,
+                            sorted(parsed.keys()) if parsed else [],
+                            _excerpt(parsed), _excerpt(content),
+                        )
                         raise RetryableModelError("模型返回内容不符合格式约定")
                     total = _total_tokens(data.get("usage"))
                     if total is not None:
@@ -146,8 +230,12 @@ class ModelClient:
                     TypeError,
                     RetryableModelError,
                 ) as exc:
+                    body_hint = last_body or "<未收到响应体>"
                     if attempt >= self.settings.max_retries:
-                        logger.warning("[%s] 模型调用重试耗尽，判定为失败: %s", prompt.name, exc)
+                        logger.warning(
+                            "[%s] 模型调用重试耗尽，判定为失败: %s；最后一次响应体=%s",
+                            prompt.name, exc, body_hint,
+                        )
                         return ModelResult(False, "", str(exc))
                     delay = min(
                         self.settings.retry_base_seconds * (2 ** attempt),
@@ -155,8 +243,9 @@ class ModelClient:
                     )
                     delay += random.uniform(0, self.settings.retry_jitter_seconds)
                     logger.warning(
-                        "[%s] 模型调用失败（第 %d/%d 次），%.2fs 后重试: %s",
+                        "[%s] 模型调用失败（第 %d/%d 次），%.2fs 后重试: %s；响应体=%s",
                         prompt.name, attempt + 1, self.settings.max_retries + 1, delay, exc,
+                        body_hint,
                     )
                     await asyncio.sleep(delay)
 
