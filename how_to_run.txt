@@ -53,19 +53,27 @@
 --------------------------
   chmod +x run.sh              # 若压缩包未保留执行权限
 
-  ./run.sh                     # 默认 = all：server + 常驻每日调度 两个进程，端口 20087
+  ./run.sh                     # 默认 = all，默认后台（DETACH=1）：server + 常驻每日调度，端口 20087，不占终端
   ./run.sh all                 # 同上
-  ./run.sh serve               # 只启动查询 API（server）
-  ./run.sh schedule            # 只启动常驻每日调度（默认 19:00 触发）
+  ./run.sh serve               # 只启动查询 API（server），后台
+  ./run.sh schedule            # 只启动常驻每日调度（默认 19:00 触发），后台
 
-  RR_SERVER_PORT=8080 ./run.sh  # 换端口（也可用 PORT=8080，或写进 .env）
-  DETACH=1 ./run.sh all         # 后台运行（docker run -d）
+  RR_SERVER_PORT=8080 ./run.sh  # 换端口（也可用 PORT=8080，或写进 .env），仍后台
+  DETACH=0 ./run.sh all         # 临时回前台：占用终端、实时刷日志，Ctrl+C 联动停两个子进程
+  DETACH=0 ./run.sh serve       # 只起 server 并前台看日志
 
-  ./run.sh once 20261201000000 # 立即跑一次分析
-  ./run.sh cleanup             # 只做保留期清理
-  ./run.sh test                # 跑离线回归测试
-  ./run.sh shell               # 进容器 /bin/sh 调试
+  ./run.sh once 20261201000000 # 立即跑一次分析（自动前台，跑完退出）
+  ./run.sh cleanup             # 只做保留期清理（自动前台）
+  ./run.sh test                # 跑离线回归测试（自动前台）
+  ./run.sh shell               # 进容器 /bin/sh 调试（自动前台，保留交互 stdin）
   ./run.sh help                # 看全部用法
+
+  默认后台时 run.sh 会打印容器 ID，随后立即返回，终端可继续用：
+    docker logs -f <容器ID>    # 跟踪 server 与调度两个子进程的日志
+    docker ps                  # 忘了 ID 就查（脚本只加 --rm，没设 --name）
+    docker stop <容器ID>       # 停止；父进程联动停子进程，--rm 自动清理容器
+  once / cleanup / test / shell 未显式设置 DETACH 时会自动保持前台，
+  避免看不到执行结果；shell 若被强制加 -d，会因缺少 stdin 立即退出。
 
   端口口径：命令行环境变量 RR_SERVER_PORT / PORT > 项目 .env 中的
   RR_SERVER_PORT > 默认 20087。run.sh 用解析出的同一个值做 -p 映射并通过
@@ -87,9 +95,9 @@
 
 5. run.sh 实际做了什么
 -----------------------
-  等价于（默认 all，端口取 20087 时）：
+  等价于（默认 all、默认后台 DETACH=1，端口取 20087 时；注意 -d）：
 
-    docker run --rm \
+    docker run --rm -d \
       --user "$(id -u):$(id -g)" \
       -v "$(pwd):/app" \
       -w /app \
@@ -162,6 +170,16 @@
 
   Q: .env 改了要重启容器吗？
      要。.env 只在进程启动时读一次，./run.sh 用的是 --rm，重新执行即可。
+
+  Q: ./run.sh 为什么不再占着终端了？想看实时日志怎么办？
+     现在默认 DETACH=1（docker run -d），执行后立即返回并打印容器 ID。
+     看实时日志：docker logs -f <容器ID>；或 DETACH=0 ./run.sh all 临时回前台。
+     停止：docker stop <容器ID>，父进程会联动停 server 与调度，--rm 自动清理。
+
+  Q: 一次性命令会不会也被后台化？
+     不会。once / cleanup / test / shell 在未显式设置 DETACH 时自动保持前台，
+     否则看不到执行结果；shell 还必须有交互 stdin，加 -d 会直接退出。
+     显式 DETACH=1 ./run.sh once 20261201000000 可强制后台。
 
   Q: 怎么确认容器确实不是 root？
      ./run.sh shell 然后执行 id，应输出 uid=1000(box) gid=1000(box)。

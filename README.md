@@ -220,10 +220,11 @@
 pip install -r requirements.txt            # 或 pip install -e .
 cp .env.example .env && vi .env            # 填 SFTP / 模型凭据（SQLite 无需凭据）
 
-./run.sh                                  # 推荐：server(20087) + 常驻每日调度 两个进程一起起
+./run.sh                                  # 推荐：默认后台（DETACH=1），server(20087) + 常驻每日调度，不占终端
+DETACH=0 ./run.sh                         # 临时回前台：实时看日志，Ctrl+C 联动停止两个子进程
 RR_SERVER_PORT=8080 ./run.sh              # 端口由 env 配置，默认 20087；也可写进 .env
-./run.sh serve                            # 只起查询 API
-./run.sh schedule                         # 只起每日调度
+./run.sh serve                            # 只起查询 API（后台）
+./run.sh schedule                         # 只起每日调度（后台）
 
 python -m reject_reason --all             # 不用容器时，等价的双进程启动
 python -m reject_reason                    # 常驻，每日 19:00 触发
@@ -239,6 +240,8 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 > 容器前置：`./run.sh` 执行 `docker run`，默认镜像名 `86_reject_reason:runtime`（`run.sh` 中 `IMAGE` 的默认值）；仓库提供 `Dockerfile`，但不含可直接 `docker load` 的镜像包，镜像须自行按 `how_to_run.txt` 第 6 节构建或由部署环境提供，否则 `./run.sh` 因镜像不存在而失败。不经容器时，安装 `requirements.txt` 后可直接用上面的 `python -m reject_reason ...` 命令启动。镜像责任人：<待指定>。
 
 另有参数：`--port`（server 端口，优先级 `--port` > `RR_SERVER_PORT` > `PORT` > 默认 `20087`）、`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
+
+`run.sh` 默认 `DETACH=1`（`docker run -d`），执行后立即返回并打印容器 ID，不占用终端；用 `docker logs -f <容器ID>` 看日志、`docker stop <容器ID>` 停止（`--rm` 自动清理）。`DETACH=0 ./run.sh all` 可临时回到前台；`once` / `cleanup` / `test` / `shell` 未显式指定 `DETACH` 时仍自动保持前台，避免看不到执行结果或交互失效。
 
 `--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
 
