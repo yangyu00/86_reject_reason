@@ -48,7 +48,6 @@ def split_body(text: str) -> tuple[str, str]:
 
 
 def stats_str2dict(stats_info_str: str) -> dict[str, float]:
-    """占比分布文本 → {拒绝原因: 百分比}。"""
     stats_info_dict: dict[str, float] = {}
     for reason_str in (stats_info_str or "").splitlines():
         line = reason_str.strip()
@@ -96,7 +95,6 @@ def number2percent(
 
 
 def merge_stats(per_business: list[dict[str, int]]) -> dict[str, int]:
-    """跨业务按标签累加条数。"""
     merged: dict[str, int] = defaultdict(int)
     for one in per_business:
         for key, value in one.items():

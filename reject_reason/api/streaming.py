@@ -14,7 +14,6 @@ NDJSON_MEDIA_TYPE = "application/x-ndjson"
 
 
 def nd_json_line(content: str, *, msg_type: int, think: bool) -> str:
-    """包装成一行 NDJSON。"""
     envelope = {
         "code": 200,
         "message": "成功",
@@ -26,7 +25,6 @@ def nd_json_line(content: str, *, msg_type: int, think: bool) -> str:
 async def nd_json_faker(
     text: str, *, msg_type: int = 4, think: bool = True, chunk_size: int = 24
 ) -> AsyncIterator[str]:
-    """把整段文本切片成流式 NDJSON 行。"""
     payload = text or ""
     step = max(1, chunk_size)
     for start in range(0, len(payload), step):
@@ -34,7 +32,6 @@ async def nd_json_faker(
 
 
 def render_stats_table(stats_info_dict: dict[str, float]) -> str:
-    """EchoOne 的 Markdown 占比表格。"""
     headers = ["拒绝原因", "占比(%)"]
     table = f"| {headers[0]} | {headers[1]} |\n"
     table += f"| {'-' * len(headers[0])} | {'-' * len(headers[0])} |\n"

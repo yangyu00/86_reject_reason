@@ -36,6 +36,11 @@
 ├── .env.example                          # 全部可覆盖项占位模板
 ├── .gitignore                            # 忽略 .idea/、inbox/、output/ 等
 ├── README.md
+├── Dockerfile                        # 运行时镜像构建（python:3.12-slim）
+├── run.sh                            # 容器一键启动脚本
+├── how_to_run.txt                    # 容器运行说明
+├── requirements-web.txt              # 查询 API 可选依赖清单
+├── .dockerignore                     # 构建上下文排除规则
 ├── io_samples/                           # 输入 / 输出对照样例
 │   ├── F0917420261201000000.csv          # 上游：\t 分隔 6 列无表头 TSV
 │   ├── WA023320261201000000.csv          # 明细：\t 分隔 8 列无表头
@@ -241,7 +246,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 另有参数：`--port`（server 端口，优先级 `--port` > `RR_SERVER_PORT` > `PORT` > 默认 `20087`）、`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
 
-`run.sh` 默认 `DETACH=1`（`docker run -d`），执行后立即返回并打印容器 ID，不占用终端；用 `docker logs -f <容器ID>` 看日志、`docker stop <容器ID>` 停止（`--rm` 自动清理）。`DETACH=0 ./run.sh all` 可临时回到前台；`once` / `cleanup` / `test` / `shell` 未显式指定 `DETACH` 时仍自动保持前台，避免看不到执行结果或交互失效。
+`run.sh` 默认 `DETACH=1`（`docker run -d`），执行后立即返回并打印容器 ID，不占用终端；用 `docker logs -f <容器ID>` 看日志、`docker stop <容器ID>` 停止（`--rm` 仅用于 `DETACH=0` 前台模式；后台容器由 `./run.sh stop` 归档日志后删除）。`DETACH=0 ./run.sh all` 可临时回到前台；`once` / `cleanup` / `test` / `shell` 未显式指定 `DETACH` 时仍自动保持前台，避免看不到执行结果或交互失效。
 
 `--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
 
@@ -269,6 +274,8 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 查询 API / 一键启动 | `--serve` / `--all` / `--host` / `RR_SERVER_PORT`（兼容 `PORT`）/ `pip install -e ".[web]"` | 不开 / `run.sh` 默认开 / `0.0.0.0` / `20087` |
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
+
+> 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_DEADLINE_HOURS` > 0；`RR_STAGE1_DEADLINE_SECONDS` / `RR_STAGE2_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
 
 > 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
 
@@ -313,7 +320,7 @@ python -m unittest discover -s tests -v
 
 | 契约 | 写侧 | 读侧 |
 | --- | --- | --- |
-| 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `pro_type, number, text`，按 `date` 过滤 |
+| 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
 | 占比行 | `f"{label:<60} {percent:^40}\n"` | 取行首标签 + 行尾 `xx.xx%` |
 
@@ -331,7 +338,7 @@ python -m unittest discover -s tests -v
 | 8 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 |
 | 9 | `--serve` 只校验 3 项 `RR_MODEL_*` |
 
-请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议。
+请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议：每行一个完整 JSON，以 `\n` 结尾；`code=200`、`message="成功"`、`data.id=1`；`data.type=4` 且 `data.think=True` 为思考态（承载占比统计），`data.type=5` 且 `data.think=False` 为正式回答（承载各业务优化建议）；无建议数据时仍给一条 `type=5 / think=False` 的空内容收尾。
 
 ### 运行
 

@@ -17,7 +17,6 @@ DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
-    """把 .env 文本解析为键值字典。"""
     if not path.is_file():
         return {}
     result: dict[str, str] = {}

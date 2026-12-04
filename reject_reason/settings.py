@@ -14,7 +14,7 @@ from typing import Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# 上游外呼策略口径 + 历史口径的并集。汇总阶段按「当日实际业务类型 ∩ 白名单」取交集。
+# 汇总阶段按「当日实际业务类型 ∩ 白名单」取交集。
 DEFAULT_BUSINESS_TYPES = frozenset(
     {
         "升档融权益", "流量包", "中高端风险修复", "套餐升档",
