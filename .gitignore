@@ -1,4 +1,6 @@
 .idea/
+# 明文凭据：.env 含 SFTP 密码与模型 API Key，禁止提交（.dockerignore 已忽略）
+.env
 __pycache__/
 *.py[cod]
 *.egg-info/

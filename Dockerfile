@@ -12,7 +12,7 @@ ARG HOST_UID=1000
 ARG HOST_GID=1000
 ARG HOST_USER=box
 
-# tzdata 供 Asia/Shanghai 本地时间（调度按 19:00 触发，UTC 会差 8 小时）
+# tzdata 供 Asia/Shanghai 本地时间（调度按 RR_UPDATE_HOUR:00 触发，UTC 会差 8 小时）
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \
     && rm -rf /var/lib/apt/lists/* \

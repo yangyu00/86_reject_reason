@@ -15,9 +15,11 @@ import csv
 import logging
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Sequence
 
+from ..abort import AbortSignal, check_abort
 from ..models import (
     AnalysisResult,
     DialogueRecord,
@@ -108,11 +110,29 @@ def _valid_single(text: str) -> bool:
 class DialogueAnalyzer:
     client: "ModelClient"
     settings: Settings
+    # 调度层抢占信号；None 表示 --once / 离线测试，行为不变。
+    abort: AbortSignal | None = None
+    # 调度层算出的「下一个触发点 - 缓冲时间」绝对时刻；None 表示无调度上下文。
+    stage1_deadline_at: datetime | None = None
+
+    # ---- 截止计算 ----
+    def _deadline_seconds(self) -> float:
+        """优先级：演练秒级覆盖 > 调度层绝对截止时刻 > --once 固定上限。
+
+        缓冲语义的关键：调度模式不从「启动时刻」加 20 小时，而是算到
+        「14:00」还剩多少秒；重启 / 补跑 / 跨日都对齐到同一个绝对时刻。
+        """
+        if self.settings.stage1_deadline_seconds > 0:
+            return self.settings.stage1_deadline_seconds
+        if self.stage1_deadline_at is not None:
+            return max(0.0, (self.stage1_deadline_at - datetime.now()).total_seconds())
+        return self.settings.stage1_limit_seconds()
 
     # ---- 预算与渲染 ----
     def _max_item_chars(self) -> int:
+        """两段对话各占一半预算，合计不超过 min(context_window, max_input_tokens)。"""
         budget = request_budget(self.settings.model, REJECTION_REASON_PROMPT)
-        return max(64, int(budget.usable / max(self.settings.model.tokens_per_char, 0.01) * 0.85))
+        return max(64, int(budget.max_content_chars() * 0.85 / 2))
 
     @staticmethod
     def _clip(text: str, limit: int) -> str:
@@ -217,9 +237,11 @@ class DialogueAnalyzer:
     # ---- 主流程 ----
     async def run(self, date_str: str) -> Stage1Outcome:
         settings = self.settings
+        check_abort(self.abort)
         settings.ensure_directories()
         started = time.monotonic()
-        deadline = StageDeadline(settings.stage1_limit_seconds())
+        deadline_seconds = self._deadline_seconds()
+        deadline = StageDeadline(deadline_seconds)
         input_path = settings.input_path(date_str)
         csv_path = settings.csv_path(date_str)
         checkpoint = Stage1Checkpoint(settings.checkpoint_path(date_str))
@@ -227,8 +249,12 @@ class DialogueAnalyzer:
             total = sum(1 for _ in iter_input_records(input_path))
             done_nos = checkpoint.done_row_nos()
             logger.info(
-                "阶段一启动: %s，共 %d 条，checkpoint 已完成 %d 条，硬截止 %.2f 小时",
-                input_path, total, len(done_nos), settings.stage1_limit_seconds() / 3600,
+                "阶段一启动: %s，共 %d 条，checkpoint 已完成 %d 条，"
+                "单条处理剩余 %.2f 小时（绝对截止=%s，缓冲=%.2fh）",
+                input_path, total, len(done_nos), deadline_seconds / 3600,
+                self.stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S")
+                if self.stage1_deadline_at is not None else "无调度上下文",
+                settings.stage1_buffer_hours,
             )
 
             deadline_hit = False
@@ -238,6 +264,7 @@ class DialogueAnalyzer:
             for batch in self._batches(
                 self._pending(input_path, done_nos), settings.dialogue_chunk_size
             ):
+                check_abort(self.abort)
                 if deadline.expired():
                     deadline_hit = True
                     break
@@ -250,6 +277,7 @@ class DialogueAnalyzer:
 
             # 有限补跑：同样受硬截止约束，不再无限循环
             for _ in range(settings.stage1_retry_rounds):
+                check_abort(self.abort)
                 if deadline.expired():
                     deadline_hit = True
                     break
@@ -274,6 +302,7 @@ class DialogueAnalyzer:
                     if row_no in records
                 ]
                 for batch in self._batches(iter(items), settings.dialogue_chunk_size):
+                    check_abort(self.abort)
                     if deadline.expired():
                         deadline_hit = True
                         break
@@ -291,6 +320,9 @@ class DialogueAnalyzer:
             if deadline.expired():
                 deadline_hit = True
 
+            # 被抢占的轮次不物化、不回传；checkpoint 中已落盘的行保留，
+            # 同日若需续跑可由 --once 复用。
+            check_abort(self.abort)
             # 无论完整还是部分，都按 checkpoint 中已完成的行物化 WA0233
             processed, business_types = checkpoint.materialize(csv_path)
             unprocessed = max(0, total - processed)
@@ -298,10 +330,13 @@ class DialogueAnalyzer:
 
             if deadline_hit:
                 logger.error(
-                    "[%s] 阶段一达到硬截止（上限 %.1f 秒 / %.2f 小时）：已处理 %d/%d 条，"
+                    "[%s] 阶段一单条处理已到截止（本轮上限 %.1f 秒 / %.2f 小时，"
+                    "绝对截止=%s）：已处理 %d/%d 条，"
                     "终止单条处理；按已处理部分生成 WA0233 并继续阶段二",
-                    date_str, settings.stage1_limit_seconds(),
-                    settings.stage1_limit_seconds() / 3600, processed, total,
+                    date_str, deadline_seconds, deadline_seconds / 3600,
+                    self.stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S")
+                    if self.stage1_deadline_at is not None else "演练/--once",
+                    processed, total,
                 )
             elif unprocessed:
                 logger.warning(

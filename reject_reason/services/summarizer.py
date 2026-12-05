@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..abort import AbortSignal, TaskAborted, check_abort
 from ..models import AnalysisResult, SummaryRecord
 from ..prompts import DEFAULT_REASON, PRODUCT_OPT_PART_PROMPT, PRODUCT_OPT_SUM_PROMPT
 from ..settings import Settings
@@ -38,6 +39,8 @@ class BusinessSummarizer:
     client: "ModelClient"
     settings: Settings
     repository: "ResultRepository"
+    # 调度层抢占信号；None 表示 --once / 离线测试，行为不变。
+    abort: AbortSignal | None = None
 
     async def run(
         self,
@@ -45,6 +48,7 @@ class BusinessSummarizer:
         csv_path: Path,
         business_types: frozenset | None = None,
     ) -> list[Path]:
+        check_abort(self.abort)
         settings = self.settings
         allowed = set(settings.allowed_business_types)
         counters, lines_by_business = self._read_details(csv_path, allowed)
@@ -64,9 +68,11 @@ class BusinessSummarizer:
         txt_paths: list[Path] = []
 
         for business_type, stamp in zip(selected, stamps):
+            check_abort(self.abort)
             counter = counters[business_type]
             lines = lines_by_business.get(business_type, [])
             body = self._distribution(counter) + _DISTRIBUTION_SEPARATOR + await self._suggestions(lines)
+            check_abort(self.abort)
             txt_path = settings.txt_path(date_str, stamp)
             txt_path.write_text(
                 f"{settings.date_prefix(date_str)}\t{business_type}\t{body}",
@@ -86,8 +92,11 @@ class BusinessSummarizer:
                 business_type, sum(counter.values()), txt_path,
             )
 
+        check_abort(self.abort)
         try:
             await asyncio.to_thread(self.repository.save_all, records)
+        except TaskAborted:
+            raise
         except Exception:
             # 数据库不可用时不能阻塞 WA0235 回传
             logger.exception("汇总结果整体入库失败，WA0235 仍会回传")
@@ -159,13 +168,20 @@ class BusinessSummarizer:
             return ""
         settings = self.settings
         max_items = settings.max_items(settings.summary_chunk_size)
+        # 单次请求的有效窗口已取 min(context_window, max_input_tokens)，
+        # 动态装桶与最终渲染都按同一份预算，避免「估算 32K、实际只收 16K」。
+        part_budget = replace(
+            request_budget(settings.model, PRODUCT_OPT_PART_PROMPT),
+            max_items=max_items,
+        )
         if settings.dynamic_chunking:
-            budget = replace(
-                request_budget(settings.model, PRODUCT_OPT_PART_PROMPT),
-                max_items=max_items,
-            )
             groups = list(
-                pack_by_budget(lines, render=lambda line: line + "\n", budget=budget)
+                pack_by_budget(
+                    lines,
+                    render=lambda line: line + "\n",
+                    budget=part_budget,
+                    clip_item=lambda line, n: line[:n],
+                )
             )
         else:
             groups = [
@@ -173,14 +189,21 @@ class BusinessSummarizer:
                 for group in chunked(lines, settings.summary_chunk_size or 100)
             ]
         logger.info(
-            "分段优化建议：%d 条记录 → %d 段（动态分块=%s，并发=%d）",
+            "分段优化建议：%d 条记录 → %d 段（动态分块=%s，并发=%d，"
+            "单次输入上限=%d tokens，可用内容预算=%d tokens）",
             len(lines), len(groups), settings.dynamic_chunking, settings.max_concurrency,
+            part_budget.effective_window, part_budget.usable,
         )
 
         pending: list[str] = []
         suggestions: list[str] = []
         for group in groups:
-            pending.append(PRODUCT_OPT_PART_PROMPT.render(input_str="\n".join(group)))
+            # 静态分块不按 token 装桶，这里统一做最后一道裁剪兜底。
+            pending.append(
+                PRODUCT_OPT_PART_PROMPT.render(
+                    input_str=part_budget.clip("\n".join(group))
+                )
+            )
             if len(pending) >= settings.max_concurrency:
                 suggestions.extend(await self._call(PRODUCT_OPT_PART_PROMPT, pending))
                 pending = []
@@ -204,6 +227,7 @@ class BusinessSummarizer:
                         suggestions,
                         render=lambda text: text + "\n-----------\n",
                         budget=induce_budget,
+                        clip_item=lambda text, n: text[:n],
                     )
                 )
             else:
@@ -214,7 +238,10 @@ class BusinessSummarizer:
             batches = ["\n-----------\n".join(group) for group in buckets]
             merged: list[str] = []
             for group in chunked(batches, settings.max_concurrency):
-                contents = [PRODUCT_OPT_SUM_PROMPT.render(sum_str=item) for item in group]
+                contents = [
+                    PRODUCT_OPT_SUM_PROMPT.render(sum_str=induce_budget.clip(item))
+                    for item in group
+                ]
                 merged.extend(await self._call(PRODUCT_OPT_SUM_PROMPT, contents))
             merged = [text.strip() for text in merged if text and text.strip()]
             if not merged:

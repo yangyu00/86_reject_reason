@@ -56,7 +56,7 @@
   ./run.sh                     # 默认 = all，默认后台（DETACH=1）：server + 常驻每日调度，端口 20087，不占终端
   ./run.sh all                 # 同上
   ./run.sh serve               # 只启动查询 API（server），后台
-  ./run.sh schedule            # 只启动常驻每日调度（默认 19:00 触发），后台
+  ./run.sh schedule            # 只启动常驻每日调度（按 RR_UPDATE_HOUR:00 触发），后台
 
   RR_SERVER_PORT=8080 ./run.sh  # 换端口（也可用 PORT=8080，或写进 .env），仍后台
   DETACH=0 ./run.sh all         # 临时回前台：占用终端、实时刷日志，Ctrl+C 联动停两个子进程
@@ -145,7 +145,7 @@
      区别仅在于基础层换成了预置的精简 CPython 3.12 + glibc 2.35 运行时。
      如果你要求严格由 Dockerfile 构建，按第 6 节重建即可，run.sh 无需改动。
 
-  b) 时区固定 Asia/Shanghai（调度 19:00 依赖本地时间），容器内 /etc/localtime
+  b) 时区固定 Asia/Shanghai（调度 RR_UPDATE_HOUR:00 依赖本地时间），容器内 /etc/localtime
      与 TZ 均已设置；.env 与全部数据都在挂载卷里，镜像本身不含任何凭据。
 
 

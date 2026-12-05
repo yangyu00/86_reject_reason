@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
@@ -86,6 +87,27 @@ class ModelClient:
             await self._session.close()
         self._session = None
 
+    def _check_input_limit(self, prompt: Prompt, user_content: str) -> None:
+        """最后一道防线：动态装桶应已保证不超，这里只做运行时粗估告警。
+
+        刻意不在超限时裁 user_content 尾部——阶段一模板尾部是 JSON 输出格式
+        说明，裁掉会让模型返回不可解析的内容。真正的内容裁剪发生在装桶与
+        render 变量处（见 token_budget / summarizer / analyzer）。
+        """
+        limit = self.settings.max_input_tokens
+        if limit <= 0:
+            return
+        estimated = math.ceil(
+            (len(prompt.system) + len(user_content))
+            * max(self.settings.tokens_per_char, 0.01)
+        )
+        if estimated > limit:
+            logger.error(
+                "[%s] 输入粗估 %d tokens 超过模型上限 %d tokens；"
+                "动态装桶本应已裁剪，请核对 RR_MODEL_MAX_INPUT_TOKENS 与模板长度",
+                prompt.name, estimated, limit,
+            )
+
     async def complete_checked(
         self,
         prompt: Prompt,
@@ -94,6 +116,7 @@ class ModelClient:
         validate: Callable[[str], bool] | None = None,
     ) -> ModelResult:
         """按用量预约 → 调用 → 结算；所有可重试失败统一退避；返回可判定结果。"""
+        self._check_input_limit(prompt, user_content)
         estimated = estimate_tokens(
             prompt.system,
             user_content,

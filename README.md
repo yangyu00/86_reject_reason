@@ -12,7 +12,9 @@
 
 | 项目 | 当前实现 |
 | --- | --- |
-| 10 万条跑不完 | **20 小时硬截止**：终止阶段一，用已处理部分生成 WA0233 → 立即回传 → **无条件进入阶段二** |
+| 每日触发 | **`RR_UPDATE_HOUR`:00 硬触发**：到点时上一轮未结束则无条件终止（cancel + 中止信号），立即以当天日期开启新一轮；上一轮已完成则安静等待到点 |
+| 10 万条跑不完 | **缓冲时间倒推的阶段一截止**：「下一个触发点 − 缓冲」到点即停止单条处理，用已处理部分生成 WA0233 → 立即回传 → **无条件进入阶段二**；调度层的每日触发抢占优先于该截止 |
+| 输入长度 | **动态装桶取 `min(context_window, max_input_tokens)`**：模型标称 32K、服务端单次输入只收 16K 时按 16K 封顶，极端长文本自动裁剪，不再发出超限请求 |
 | 单条处理成本 | **一次调用**直接出 `label_idx` + 分析过程，标签对齐为本地纯函数 |
 | 10 万条内存 | SQLite checkpoint 边处理边落盘，`ORDER BY row_no` 流式物化，内存恒定 |
 | 中间文件 | 分段建议与分层归纳都在内存完成 |
@@ -66,7 +68,7 @@
 │   ├── web.py                            # --serve 入口（可选依赖）
 │   ├── services/
 │   │   ├── checkpoint.py                 # SQLite 状态
-│   │   ├── analyzer.py                   # 阶段一（单次调用 + 20h 硬截止）
+│   │   ├── analyzer.py                   # 阶段一（单次调用 + 缓冲倒推的绝对截止）
 │   │   ├── summarizer.py                 # 阶段二（占比统计 + 建议归纳）
 │   │   ├── pipeline.py                   # 两次回传编排
 │   │   └── token_budget.py               # token 预算装桶
@@ -86,10 +88,24 @@
 
 ---
 
-## 4. 核心机制：20 小时硬截止（必须优化点）
+## 4. 核心机制：缓冲时间倒推的阶段一截止
+
+> **两级时间线**（优先级从高到低）：
+> 1. **每日 `RR_UPDATE_HOUR`:00 硬触发**：到点无条件 `cancel` 上一轮并置 `AbortSignal`，
+>    各阶段边界（模型批次、WA0233 物化、WA0235 写盘、入库、SFTP 取数与回传）
+>    检查后立即停止，不再产出或回传，随即开启当天任务；
+> 2. **阶段一截止 = 下一个触发点 − `RR_STAGE1_BUFFER_HOURS`**：到点停止消费新行，
+>    按已处理部分交付，剩余时间全部留给阶段二（汇总 / 建议 / 入库 / 回传）。
+>
+> 缓冲 4 小时 + 18:00 触发 ⇒ **14:00 结束阶段一单条处理**，14:00~18:00 是给阶段二的余量。
+> 原来的「20 小时硬截止」等价于 `24h 调度周期 − 4h 缓冲`，但旧写法从「启动时刻」
+> 起算，重启 / 补跑 / 跨日会漂移；新写法对齐到绝对时刻，任何启动时机结果一致。
 
 ```
-阶段一开始，StageDeadline(20h) 启动
+18:00 触发，next_trigger → 次日 18:00
+   │
+   ├─ 阶段一绝对截止 = 次日 18:00 − 缓冲(4h) = 次日 14:00
+   │      ↓ 换算成「从现在起还剩多少秒」→ StageDeadline(remaining)
    │
    ├─ 逐批从输入流取行（惰性，不预读全量）
    ├─ 每条：wait_for(单次模型调用, timeout=min(剩余时间, RR_MODEL_TIMEOUT_SECONDS+5))
@@ -99,7 +115,7 @@
           │
           ├─ 未到期 → 继续下一批；结束后做有限轮失败补跑（同样受截止约束）
           │
-          └─ 到期 → 立即停止消费新行
+          └─ 到期（14:00）→ 立即停止消费新行
                    ↓
               checkpoint.materialize() 按 row_no 流式写 WA0233（只含已处理行）
                    ↓
@@ -107,7 +123,7 @@
                    ↓
               无条件进入阶段二：按已处理明细统计 / 建议 / 入库 / 回传 WA0235
                    ↓
-              当日任务完成（metrics 标 partial=true、deadline_hit=true），休眠到次日
+              当日任务完成（metrics 标 partial=true、deadline_hit=true），等待到下一个 RR_UPDATE_HOUR:00 触发点
 ```
 
 要点：
@@ -116,7 +132,39 @@
 - 到点后**不再重试、不再等待**，`asyncio.wait_for` 的超时取「剩余时间」与 `RR_MODEL_TIMEOUT_SECONDS + 5` 的较小值，在途单条调用按该超时截断；
 - 部分交付时 WA0233 只含已处理行，保持输入相对顺序（行号不连续是预期行为）；
 - `Stage1Outcome` 给出 `csv_path / total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / duration_seconds / retry_rounds / business_types`；`PipelineResult.metrics` 给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / stage1_duration_seconds / stage1_retry_rounds / summary_files / detail_uploaded / summary_uploaded`；调度层只打 WARNING，不反复重试当天；
-- 配置：`RR_STAGE1_DEADLINE_HOURS=20`（默认 20 小时），`RR_STAGE1_DEADLINE_SECONDS>0` 可覆盖小时数用于压测/演练。
+- 配置：`RR_STAGE1_BUFFER_HOURS=4`（默认 4 小时）。旧键 `RR_STAGE1_DEADLINE_HOURS` 已废弃，若仍配置则按 `24 − 旧值` 自动换算（20 → 4），`Settings.from_env()` 会打一条 INFO 提示；`RR_STAGE1_DEADLINE_SECONDS>0` 时改为「从启动算 N 秒」，用于压测 / 演练 / 离线回归；
+- **无调度上下文**（`--once`、查询 API）时退回 `(24 − 缓冲)` 小时的固定上限，默认即 20 小时，与旧行为一致；
+- 若程序在 14:00 之后才启动（重启补跑），阶段一剩余秒数为 0，不消费新行，直接按 checkpoint 已有行交付并进入阶段二。
+
+### 4.1 单次输入硬上限与动态装桶
+
+模型标称 `RR_MODEL_CONTEXT_WINDOW=32768`（输入 + 输出总上下文），但服务端对
+**单次请求输入 prompt 只收 `RR_MODEL_MAX_INPUT_TOKENS=16384` tokens**。只按
+`context_window` 装桶会发出超限请求，被截断或 4xx 拒绝，且阶段二分段 / 归纳的
+上下文越长越容易踩中。
+
+动态计算统一取：
+
+```
+effective_window = min(context_window, max_input_tokens)      # 本例 16384
+usable = min(
+    (effective_window − max_output_tokens − system − 模板) × budget_safety_ratio
+        − reserve_output_tokens,
+    TPM 窗口有效额度,
+    effective_window − system − 模板                            # 绝对硬顶，下限保护不得反超
+)
+```
+
+| 环节 | 受约束方式 |
+| --- | --- |
+| 阶段一单条调用 | 两段对话各占一半 `usable`，合计不超输入硬顶 |
+| 阶段二分段建议 | `pack_by_budget` 按 `usable` 贪心装桶；单条超长自动 `clip_item` 裁剪；render 变量再做一次 `budget.clip()` 兜底 |
+| 分层归纳 | 同一份 `usable` 装桶 + 裁剪，多层收敛过程每一轮都不超限 |
+| 运行时兜底 | `ModelClient._check_input_limit()` 粗估 `system + user_content`，超限时打 ERROR 日志（不在尾部裁模板，避免破坏阶段一的 JSON 输出格式说明） |
+
+`TokenBudget` 的 `max(256, budget)` 下限保护额外受 `hard_content_cap` 封顶，
+避免「配置写得很小」时兜底值反而把 16384 的约束架空。关闭该约束把
+`RR_MODEL_MAX_INPUT_TOKENS` 设为 `0` 即可（退化为只按 `context_window` 计算）。
 
 ---
 
@@ -232,13 +280,14 @@ RR_SERVER_PORT=8080 ./run.sh              # 端口由 env 配置，默认 20087�
 ./run.sh schedule                         # 只起每日调度（后台）
 
 python -m reject_reason --all             # 不用容器时，等价的双进程启动
-python -m reject_reason                    # 常驻，每日 19:00 触发
+python -m reject_reason                    # 常驻，每日 RR_UPDATE_HOUR:00 触发（本部署 18:00）
 python -m reject_reason --once 20261201000000   # 立即跑一次
 python -m reject_reason --cleanup-only    # 只做保留期清理（本地 + 远端 + 汇总库）
 RR_RETENTION_DRY_RUN=true python -m reject_reason --cleanup-only
 pip install -e ".[web]"                   # 仅查询 API 需要（fastapi / uvicorn / pydantic）
 python -m reject_reason --serve           # 起查询 API，端口默认 20087，只要求 3 项 RR_MODEL_* 凭据
-RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # 演练 60s 截止
+RR_STAGE1_DEADLINE_SECONDS=60 python -m reject_reason --once 20261201000000  # 演练：从启动算 60s 截止
+RR_STAGE1_BUFFER_HOURS=2 python -m reject_reason   # 缓冲 2h：16:00 结束阶段一（18:00 触发时）
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
@@ -253,7 +302,21 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 `.env` 由标准库加载，进程里已有的同名环境变量优先；`--once` 与每日调度模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--serve` 只校验 3 项 `RR_MODEL_*`；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
 > 运行约束：Python >= 3.9，单个业务进程内部为单进程 asyncio（`--all` 模式下 server 与调度是两个独立进程，各自单进程 asyncio）；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
-> 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次，随后休眠到次日触发点。
+> 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次。
+>
+> **每轮的终止线由 `next_trigger(触发时刻, RR_UPDATE_HOUR)` 给出，即严格晚于当前时刻的下一个每日触发点**，绝不能用「任务完成时刻 + 1 天」推算——一轮若跨日、且在次日触发点前结束（例如 4 号 18:00 启动、5 号 16:00 才收尾），旧算法会把下一触发点排到 6 号 18:00，直接跳过 5 号。
+>
+> 到触发点时：
+> 1. 上一轮已结束 → 直接开启当天轮次；
+> 2. 上一轮仍未结束 → 先置 `AbortSignal`（阻止 `asyncio.to_thread` 里的同步 SFTP / SQLite 继续发起新 IO），再 `cancel` 该轮 asyncio 任务；纯 async 的模型调用立即中断，同步 IO 最多给 5 秒收尾窗口，超时也直接开新轮；
+> 3. 日期一律按**触发时刻**重新取 `YYYYMMDD000000`，绝不沿用上一轮日期；
+> 4. 当天文件未就绪时按 `RR_RETRY_INTERVAL_SECONDS` 重试，但重试窗口不超过本轮终止线，到点即放手，不挤占下一天。
+>
+> **阶段一缓冲截止**：每轮另算 `stage1_deadline_at = trigger − RR_STAGE1_BUFFER_HOURS`，作为绝对时刻透传给 `DialogueAnalyzer`，由它换算成「从现在起还剩多少秒」的 `StageDeadline`。默认缓冲 4h + 18:00 触发 ⇒ **14:00 结束阶段一单条处理**，14:00~18:00 留给阶段二。它不再从「本轮启动时刻」起算，因此重启、补跑、跨日都对齐到同一绝对时刻；14:00 之后才启动的轮次阶段一剩余秒数为 0，不消费新行。
+>
+> **输入长度约束**：阶段二分段 / 分层归纳的动态装桶、阶段一单条对话裁剪，统一按 `min(RR_MODEL_CONTEXT_WINDOW, RR_MODEL_MAX_INPUT_TOKENS)` 计算（默认 16384），详见第 4.1 节。
+>
+> 被抢占轮次的 checkpoint 中已落盘行保留，如需补跑可用 `--once YYYYMMDD000000`。
 
 ---
 
@@ -261,10 +324,12 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 | 分组 | 变量 | 默认 |
 | --- | --- | --- |
-| 阶段一硬截止 | `RR_STAGE1_DEADLINE_HOURS` / `RR_STAGE1_DEADLINE_SECONDS` | `20` / `0` |
+| 阶段一缓冲 | `RR_STAGE1_BUFFER_HOURS` / `RR_STAGE1_DEADLINE_SECONDS` | `4` / `0`（18:00 − 4h = 14:00 结束单条处理；秒级项 >0 时改为从启动算 N 秒用于演练） |
+| 模型输入上限 | `RR_MODEL_MAX_INPUT_TOKENS` / `RR_MODEL_CONTEXT_WINDOW` | `16384` / `32768`（动态装桶取 `min`） |
 | 失败补跑 | `RR_STAGE1_RETRY_ROUNDS` / `RR_STAGE1_RETRY_INTERVAL_SECONDS` | `2` / `15` |
 | 阶段二 | `RR_STAGE2_DEADLINE_SECONDS` | `0`（不限，异常降级） |
-| 调度 | `RR_UPDATE_HOUR` / `RR_RETRY_INTERVAL_SECONDS` | `19` / `600` |
+| 调度 | `RR_UPDATE_HOUR` / `RR_RETRY_INTERVAL_SECONDS` | `19` / `600`（本部署 `.env` 为 `18`） |
+| 抢占收尾 | `CANCEL_SETTLE_SECONDS`（`scheduler.py` 常量） | `5`（被 cancel 轮次的最长等待，超时直接开新轮） |
 | 并发 | `RR_MAX_CONCURRENCY` | `8` |
 | 分块 | `RR_DIALOGUE_CHUNK_SIZE` / `RR_SUMMARY_CHUNK_SIZE` / `RR_INDUCTION_BATCH_SIZE` / `RR_DYNAMIC_CHUNKING` | `0` / `0` / `0` / `true` |
 | 业务白名单 | `RR_BUSINESS_TYPES`（逗号分隔） | 内置 9 类并集 |
@@ -275,7 +340,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
 
-> 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_DEADLINE_HOURS` > 0；`RR_STAGE1_DEADLINE_SECONDS` / `RR_STAGE2_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
+> 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_BUFFER_HOURS` ∈ [0, 24)；`RR_STAGE1_DEADLINE_SECONDS` / `RR_STAGE2_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_INPUT_TOKENS` ≥ 0（0 = 关闭输入硬顶），启用时须 > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
 
 > 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
 
@@ -300,9 +365,15 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 python -m unittest discover -s tests -v
 ```
 
-覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「20 小时硬截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
+覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「阶段一截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。
 
-成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 49 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 45 项）。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+`tests/test_scheduler.py` 覆盖调度抢占：`next_trigger` 在跨日完成场景下仍指向当天 18:00（旧算法的漏跑回归）、18:00 到点时终止上一轮并开启当天轮次、两轮正常完成时不在同一天重复跑、`AbortSignal` 在 SFTP / 回传边界生效、**处理途中被抢占后不物化 WA0233 且不回传任何文件**，以及每轮阶段一截止时刻为 14:00 的断言。
+
+`tests/test_buffer_and_context.py` 覆盖本次两项改动：缓冲时间倒推的绝对截止（18:00 − 4h = 14:00）、旧键 `20 → 4` 自动换算、`--once` 退化为 20h 固定上限、绝对时刻 / 演练秒数 / 固定上限三者的优先级、14:00 后启动剩余秒数为 0；以及输入硬上限：`min(context_window, max_input_tokens)` 生效、下限保护不反超硬顶、超长单条被裁剪、**分段 + 多层归纳全链路实际发出的每条 prompt 粗估均 ≤ 16384**、`max_input_tokens=0` 可关闭约束。
+
+全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
+
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 87 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 83 项）。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
 
 ---
 

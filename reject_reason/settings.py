@@ -1,18 +1,27 @@
 """集中配置：运行参数、文件路径工厂与外部连接信息。
 
 - 输入目录为 ``inbox/``，输出固定在 ``output/``；
-- 阶段一硬截止按「小时」配置（默认 20 小时），另留秒级覆盖项便于演练与测试；
+- 阶段一按「缓冲时间」倒推绝对截止：下一个每日触发点 - 缓冲时间，
+  余量留给阶段二与抢占收尾；另留秒级覆盖项便于演练与测试；
+- 单次请求的输入长度同时受模型上下文窗口与服务端输入硬上限约束；
 - 所有凭据只从 ``RR_*`` 环境变量读取，源码不保留明文。
 """
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Mapping
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+logger = logging.getLogger(__name__)
+
+# 每日调度周期：缓冲时间以 24 小时为基准倒推阶段一截止。
+SCHEDULE_PERIOD_HOURS = 24.0
 
 # 汇总阶段按「当日实际业务类型 ∩ 白名单」取交集。
 DEFAULT_BUSINESS_TYPES = frozenset(
@@ -54,7 +63,11 @@ class ModelSettings:
     retry_429_base_seconds: float = 2.0
 
     # 上下文动态分块
+    # context_window：模型标称总上下文（输入 + 输出）
+    # max_input_tokens：模型服务端对「单次请求输入 prompt」的硬上限，
+    #   动态装桶取 min(两者) 作为封顶，避免按 32768 估算却被 16384 截断 / 拒绝。
     context_window: int = 32768
+    max_input_tokens: int = 16384
     max_output_tokens: int = 2048
     budget_safety_ratio: float = 0.9
 
@@ -71,9 +84,11 @@ class Settings:
     update_hour: int = 19
     retry_interval_seconds: float = 600.0
 
-    # 阶段一硬截止：20 小时内没跑完单条处理即终止，按已处理部分交付并进入阶段二
-    stage1_deadline_hours: float = 20.0
-    stage1_deadline_seconds: float = 0.0        # >0 时覆盖 hours（演练/测试用）
+    # 缓冲时间：阶段一必须在「下一个每日触发点 - 本值」之前结束单条处理，
+    # 例如 RR_UPDATE_HOUR=18、缓冲 4 小时 → 阶段一 14:00 截止，14:00~18:00 留给阶段二。
+    # 调度模式用绝对截止时刻；--once / 无调度上下文时退化为 (24 - 缓冲) 小时的固定上限。
+    stage1_buffer_hours: float = 4.0
+    stage1_deadline_seconds: float = 0.0        # >0 时覆盖绝对值（演练/测试用，从启动算）
     stage1_retry_rounds: int = 2                # 有限补跑，不再无限拖到时限
     stage1_retry_interval_seconds: float = 15.0
     stage2_deadline_seconds: float = 0.0        # 0 = 阶段二不限时（仍会降级兜底）
@@ -126,11 +141,18 @@ class Settings:
         return self.sqlite_db_path or self.local_output_dir / "results.db"
 
     def stage1_limit_seconds(self) -> float:
-        return (
-            self.stage1_deadline_seconds
-            if self.stage1_deadline_seconds > 0
-            else self.stage1_deadline_hours * 3600.0
-        )
+        """无调度上下文（--once / 离线测试）时的固定上限。
+
+        调度模式不看这个值：DailyScheduler 会算出「下一个触发点 - 缓冲时间」
+        这一绝对时刻，直接传给 DialogueAnalyzer 换算成剩余秒数。
+        """
+        if self.stage1_deadline_seconds > 0:
+            return self.stage1_deadline_seconds
+        return max(0.0, SCHEDULE_PERIOD_HOURS - self.stage1_buffer_hours) * 3600.0
+
+    def stage1_deadline_at(self, trigger: datetime) -> datetime:
+        """阶段一绝对截止时刻 = 本轮触发线 - 缓冲时间。"""
+        return trigger - timedelta(hours=self.stage1_buffer_hours)
 
     def input_filename(self, date_str: str) -> str:
         return f"{self.input_prefix}{date_str}.{self.input_suffix}"
@@ -204,10 +226,26 @@ class Settings:
         else:
             sqlite_db_path = None
 
+        # 缓冲时间优先读新键；只配了旧的 RR_STAGE1_DEADLINE_HOURS 时按
+        # 「24h 调度周期 - 旧截止小时」换算，保证老 .env 不改也能平滑迁移（20 → 4）。
+        buffer_raw = e.get("RR_STAGE1_BUFFER_HOURS")
+        legacy_raw = e.get("RR_STAGE1_DEADLINE_HOURS")
+        if buffer_raw not in (None, ""):
+            stage1_buffer_hours = float(buffer_raw)
+        elif legacy_raw not in (None, ""):
+            stage1_buffer_hours = max(0.0, SCHEDULE_PERIOD_HOURS - float(legacy_raw))
+            logger.info(
+                "RR_STAGE1_DEADLINE_HOURS 已废弃，按 24h - %s 换算为缓冲 %.2f 小时；"
+                "建议改用 RR_STAGE1_BUFFER_HOURS",
+                legacy_raw, stage1_buffer_hours,
+            )
+        else:
+            stage1_buffer_hours = 4.0
+
         return cls(
             update_hour=integer("RR_UPDATE_HOUR", 19),
             retry_interval_seconds=decimal("RR_RETRY_INTERVAL_SECONDS", 600.0),
-            stage1_deadline_hours=decimal("RR_STAGE1_DEADLINE_HOURS", 20.0),
+            stage1_buffer_hours=stage1_buffer_hours,
             stage1_deadline_seconds=decimal("RR_STAGE1_DEADLINE_SECONDS", 0.0),
             stage1_retry_rounds=integer("RR_STAGE1_RETRY_ROUNDS", 2),
             stage1_retry_interval_seconds=decimal("RR_STAGE1_RETRY_INTERVAL_SECONDS", 15.0),
@@ -246,6 +284,7 @@ class Settings:
                 max_429_retries=integer("RR_MODEL_MAX_429_RETRIES", 3),
                 retry_429_base_seconds=decimal("RR_MODEL_RETRY_429_BASE_SECONDS", 2.0),
                 context_window=integer("RR_MODEL_CONTEXT_WINDOW", 32768),
+                max_input_tokens=integer("RR_MODEL_MAX_INPUT_TOKENS", 16384),
                 max_output_tokens=integer("RR_MODEL_MAX_OUTPUT_TOKENS", 2048),
                 budget_safety_ratio=decimal("RR_MODEL_BUDGET_SAFETY_RATIO", 0.9),
                 max_retries=integer("RR_MODEL_MAX_RETRIES", 3),
@@ -274,8 +313,10 @@ class Settings:
                 raise ConfigurationError("缺少必需环境变量：" + ", ".join(missing))
         if not 0 <= self.update_hour <= 23:
             raise ConfigurationError("RR_UPDATE_HOUR 必须在 0~23 之间")
-        if self.stage1_deadline_hours <= 0:
-            raise ConfigurationError("RR_STAGE1_DEADLINE_HOURS 必须大于 0")
+        if not 0 <= self.stage1_buffer_hours < SCHEDULE_PERIOD_HOURS:
+            raise ConfigurationError(
+                f"RR_STAGE1_BUFFER_HOURS 必须在 [0, {SCHEDULE_PERIOD_HOURS:g}) 之间"
+            )
         if self.stage1_deadline_seconds < 0 or self.stage2_deadline_seconds < 0:
             raise ConfigurationError("阶段截止秒数不能为负")
         if self.stage1_retry_rounds < 0:
@@ -294,6 +335,15 @@ class Settings:
             raise ConfigurationError("RR_MODEL_TOKENS_PER_CHAR 必须大于 0")
         if self.model.context_window <= self.model.max_output_tokens + 1024:
             raise ConfigurationError("RR_MODEL_CONTEXT_WINDOW 必须大于 RR_MODEL_MAX_OUTPUT_TOKENS + 1024")
+        if self.model.max_input_tokens < 0:
+            raise ConfigurationError(
+                "RR_MODEL_MAX_INPUT_TOKENS 不能为负（0 表示关闭输入硬顶，只按 context_window 计算）"
+            )
+        if 0 < self.model.max_input_tokens <= self.model.max_output_tokens + 1024:
+            raise ConfigurationError(
+                "RR_MODEL_MAX_INPUT_TOKENS 必须大于 RR_MODEL_MAX_OUTPUT_TOKENS + 1024，"
+                "否则扣掉输出预留后无可用输入预算"
+            )
         if not 0 < self.model.budget_safety_ratio <= 1:
             raise ConfigurationError("RR_MODEL_BUDGET_SAFETY_RATIO 必须在 (0, 1] 之间")
         if self.model.max_retries < 0 or self.model.max_429_retries < 0:

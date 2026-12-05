@@ -19,6 +19,7 @@ from typing import Iterator
 
 import paramiko
 
+from ..abort import AbortSignal, check_abort
 from ..settings import Settings
 from .retention import file_date
 
@@ -78,13 +79,15 @@ class SftpGateway:
             ssh.close()
 
     # ---- 取数 ----
-    def fetch_daily(self, date_str: str) -> bool:
+    def fetch_daily(self, date_str: str, abort: AbortSignal | None = None) -> bool:
         """拉取当日唯一待处理文件到 ``inbox/F09174{date_str}.csv``。"""
+        check_abort(abort)
         settings = self.settings
         local_path = settings.input_path(date_str)
         local_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = local_path.with_name(local_path.name + ".part")
         try:
+            check_abort(abort)
             with self._open() as sftp:
                 exact = posixpath.basename(settings.remote_input_path(date_str))
                 try:
@@ -101,7 +104,9 @@ class SftpGateway:
                     return False
                 remote_path = posixpath.join(settings.remote_input_dir, chosen)
                 logger.info("发现当日待处理文件: %s", remote_path)
+                check_abort(abort)
                 sftp.get(remote_path, str(part_path))
+            check_abort(abort)
             os.replace(part_path, local_path)
         except (OSError, IOError, paramiko.SSHException) as exc:
             logger.warning("SFTP 取数失败: %s", exc)
@@ -111,12 +116,19 @@ class SftpGateway:
         return local_path.exists() and local_path.stat().st_size > 0
 
     # ---- 回传 ----
-    def upload_detail(self, date_str: str) -> int:
+    def upload_detail(
+        self, date_str: str, abort: AbortSignal | None = None
+    ) -> int:
         """阶段一结束：立即回传 WA0233。"""
         csv_path = self.settings.csv_path(date_str)
-        return self._upload([csv_path])
+        return self._upload([csv_path], abort)
 
-    def upload_summaries(self, date_str: str, include_detail: bool = False) -> int:
+    def upload_summaries(
+        self,
+        date_str: str,
+        include_detail: bool = False,
+        abort: AbortSignal | None = None,
+    ) -> int:
         """阶段二结束：回传当日全部 WA0235；必要时补传之前失败的 WA0233。"""
         settings = self.settings
         txt_paths = sorted(
@@ -127,16 +139,19 @@ class SftpGateway:
             if path.is_file()
         )
         paths = ([settings.csv_path(date_str)] if include_detail else []) + list(txt_paths)
-        return self._upload(paths)
+        return self._upload(paths, abort)
 
-    def _upload(self, paths: list) -> int:
+    def _upload(self, paths: list, abort: AbortSignal | None = None) -> int:
+        check_abort(abort)
         settings = self.settings
         existing = [path for path in paths if path.is_file()]
         if not existing:
             logger.warning("无输出文件可回传")
             return 0
+        check_abort(abort)
         with self._open() as sftp:
             for path in existing:
+                check_abort(abort)
                 remote_path = posixpath.join(settings.remote_output_dir, path.name)
                 tmp_remote = remote_path + ".tmp"
                 sftp.put(str(path), tmp_remote)

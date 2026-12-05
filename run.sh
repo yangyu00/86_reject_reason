@@ -112,7 +112,7 @@ usage() {
   all                 默认：后台同时启动 server 与常驻每日调度（两个独立进程）
   serve               只启动查询 API（server）
   once YYYYMMDD000000 立即跑一次分析
-  schedule            只启动常驻每日调度（19:00 触发）
+  schedule            只启动常驻每日调度（按 RR_UPDATE_HOUR:00 触发，本部署 18:00）
   cleanup             只执行一次保留期清理
   test                运行项目离线回归测试
   shell               进入容器 /bin/sh（调试用）
