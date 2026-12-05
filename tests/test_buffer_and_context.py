@@ -51,7 +51,7 @@ class BufferHoursTest(unittest.TestCase):
         )
 
     def test_fixed_limit_is_period_minus_buffer(self):
-        """--once 无调度上下文时退化为 (24 - 缓冲) 小时：4h → 20h，与旧行为一致。"""
+        """--once 无调度上下文时退化为 (24 - 缓冲) 小时：4h → 20h。"""
         self.assertEqual(Settings(stage1_buffer_hours=4).stage1_limit_seconds(), 20 * 3600)
         self.assertEqual(Settings(stage1_buffer_hours=6).stage1_limit_seconds(), 18 * 3600)
 
@@ -60,7 +60,7 @@ class BufferHoursTest(unittest.TestCase):
         self.assertEqual(settings.stage1_limit_seconds(), 60)
 
     def test_legacy_deadline_key_is_converted(self):
-        """老 .env 只写了 20 小时截止时，自动换算成 4 小时缓冲，平滑迁移。"""
+        """仅配置 RR_STAGE1_DEADLINE_HOURS 时，自动按 24h 周期换算成 4 小时缓冲。"""
         settings = Settings.from_env({"RR_STAGE1_DEADLINE_HOURS": "20"})
         self.assertEqual(settings.stage1_buffer_hours, 4.0)
 

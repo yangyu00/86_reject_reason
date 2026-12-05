@@ -67,7 +67,7 @@ class SqliteRepositoryTest(unittest.TestCase):
             "RR_MODEL_KEY": "key",
         }
         settings = Settings.from_env(env)
-        settings.validate(strict=True)  # 只剩 6 项外部凭据，不应再要求外部数据库配置
+        settings.validate(strict=True)  # 6 项外部凭据，不要求外部数据库配置
         self.assertEqual(settings.sqlite_path, settings.local_output_dir / "results.db")
 
 

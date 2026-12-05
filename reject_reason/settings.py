@@ -227,7 +227,7 @@ class Settings:
             sqlite_db_path = None
 
         # 缓冲时间优先读新键；只配了旧的 RR_STAGE1_DEADLINE_HOURS 时按
-        # 「24h 调度周期 - 旧截止小时」换算，保证老 .env 不改也能平滑迁移（20 → 4）。
+        # 「24h 调度周期 - 旧截止小时」换算（20 → 4）。
         buffer_raw = e.get("RR_STAGE1_BUFFER_HOURS")
         legacy_raw = e.get("RR_STAGE1_DEADLINE_HOURS")
         if buffer_raw not in (None, ""):

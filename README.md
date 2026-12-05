@@ -24,7 +24,7 @@
 | 回传 | 拆成两次：WA0233 阶段一结束即传；WA0235 阶段二结束再传，失败还会补传 |
 | 远端取数 | 按「当天日期 + 命名契约」发现**当天唯一**待处理文件，精确名优先 |
 | 并发 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流 |
-| 凭据 | `.dockerignore` 已忽略 `.env`；`.gitignore` 未列出 `.env` |
+| 凭据 | `.gitignore` 与 `.dockerignore` 均已忽略 `.env` |
 
 阶段一状态由单一 `output/.state/stage1_YYYYMMDD.db` 持久化：已完成行同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。
 
@@ -82,7 +82,7 @@
 
 ## 3. 必须实现的三项功能
 
-1. **SFTP 取数**：远端每天只生成一个待处理文件。`SftpGateway.fetch_daily()` 列出远端输入目录，按 `F09174{当天8位日期}{6位时间}.csv` 发现（精确文件名优先），落 `.part` 后原子替换到 `inbox/F09174{date_str}.csv`，并二次校验非空。未就绪时由 `DailyScheduler` 每 10 分钟重试。
+1. **SFTP 取数**：远端每天只生成一个待处理文件。`SftpGateway.fetch_daily()` 列出远端输入目录，按 `F09174{当天8位日期}{6位时间}.csv` 发现（精确文件名优先），落 `.part` 后原子替换到 `inbox/F09174{date_str}.csv`，并二次校验非空。未就绪时由 `DailyScheduler` 每 10 分钟重试。同一天匹配到多个候选时，`select_daily_input()` 按文件名排序取最后一个并打 WARNING；一个都没匹配到返回 `None`。
 2. **逐条分析 → WA0233 → 回传**：`DialogueAnalyzer` 对每条对话调一次大模型，产出「分析过程」和标准「拒绝原因」，写出 `output/WA0233{YYYYMMDD000000}.csv`，`Pipeline` 立刻调 `upload_detail()` 回传远端。
 3. **占比 + 建议 → WA0235 → 入库 + 回传**：`BusinessSummarizer` 按业务类型统计拒绝原因占比，用 LLM 分段生成再分层归纳出优化建议，每个业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，批量写入本地 SQLite 库的 `ABtext` 表，最后 `upload_summaries()` 回传。
 
@@ -98,8 +98,6 @@
 >    按已处理部分交付，剩余时间全部留给阶段二（汇总 / 建议 / 入库 / 回传）。
 >
 > 缓冲 4 小时 + 18:00 触发 ⇒ **14:00 结束阶段一单条处理**，14:00~18:00 是给阶段二的余量。
-> 原来的「20 小时硬截止」等价于 `24h 调度周期 − 4h 缓冲`，但旧写法从「启动时刻」
-> 起算，重启 / 补跑 / 跨日会漂移；新写法对齐到绝对时刻，任何启动时机结果一致。
 
 ```
 18:00 触发，next_trigger → 次日 18:00
@@ -133,7 +131,7 @@
 - 部分交付时 WA0233 只含已处理行，保持输入相对顺序（行号不连续是预期行为）；
 - `Stage1Outcome` 给出 `csv_path / total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / duration_seconds / retry_rounds / business_types`；`PipelineResult.metrics` 给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / stage1_duration_seconds / stage1_retry_rounds / summary_files / detail_uploaded / summary_uploaded`；调度层只打 WARNING，不反复重试当天；
 - 配置：`RR_STAGE1_BUFFER_HOURS=4`（默认 4 小时）。旧键 `RR_STAGE1_DEADLINE_HOURS` 已废弃，若仍配置则按 `24 − 旧值` 自动换算（20 → 4），`Settings.from_env()` 会打一条 INFO 提示；`RR_STAGE1_DEADLINE_SECONDS>0` 时改为「从启动算 N 秒」，用于压测 / 演练 / 离线回归；
-- **无调度上下文**（`--once`、查询 API）时退回 `(24 − 缓冲)` 小时的固定上限，默认即 20 小时，与旧行为一致；
+- **无调度上下文**（`--once`、查询 API）时退回 `(24 − 缓冲)` 小时的固定上限，默认即 20 小时；
 - 若程序在 14:00 之后才启动（重启补跑），阶段一剩余秒数为 0，不消费新行，直接按 checkpoint 已有行交付并进入阶段二。
 
 ### 4.1 单次输入硬上限与动态装桶
@@ -231,6 +229,8 @@ usable = min(
 
 `DEFAULT_REASON = LABELS[0]`（短秒挂机）；`LABELS_TEXT` 为 `f"{index + 1}. {label}"` 逐行拼接，作为阶段一提示词的标签清单注入。
 
+`align_label(raw, label_idx)` 的对齐顺序为：合法序号（1~28）→ 文本精确命中 → 子串包含 → `difflib` 模糊匹配（cutoff=0.6）→ `DEFAULT_REASON`；全过程本地纯函数，零模型调用。
+
 **默认业务白名单（`DEFAULT_BUSINESS_TYPES`，9 类）**：`升档融权益` / `流量包` / `中高端风险修复` / `套餐升档` / `模组升档` / `宽带新装` / `修复` / `宽带提速` / `FTTR`。`RR_BUSINESS_TYPES` 留空时取该集合，非空时按逗号切分并 `strip()` 后覆盖。
 
 **空值记号（`NULL_TOKENS`）**：`\N` / `NULL` / `null`。
@@ -297,6 +297,8 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 `run.sh` 默认 `DETACH=1`（`docker run -d`），执行后立即返回并打印容器 ID，不占用终端；用 `docker logs -f <容器ID>` 看日志、`docker stop <容器ID>` 停止（`--rm` 仅用于 `DETACH=0` 前台模式；后台容器由 `./run.sh stop` 归档日志后删除）。`DETACH=0 ./run.sh all` 可临时回到前台；`once` / `cleanup` / `test` / `shell` 未显式指定 `DETACH` 时仍自动保持前台，避免看不到执行结果或交互失效。
 
+`run.sh` 固定容器名 `--name 86_reject_reason`（可用 `CONTAINER_NAME` 覆盖），后台模式不加 `--rm`；启动后按 `STARTUP_CHECK_SECONDS`（默认 3 秒）做秒退自检，失败时保留容器并把日志归档到 `output/run.log`（`RR_RUN_LOG` 可覆盖）。`./run.sh logs` 跟踪日志，`./run.sh stop` 归档日志后删除容器；再次启动会自动归档并清理上次退出的容器。
+
 `--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
 
 `.env` 由标准库加载，进程里已有的同名环境变量优先；`--once` 与每日调度模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--serve` 只校验 3 项 `RR_MODEL_*`；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
@@ -304,7 +306,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 > 运行约束：Python >= 3.9，单个业务进程内部为单进程 asyncio（`--all` 模式下 server 与调度是两个独立进程，各自单进程 asyncio）；调度时刻与文件名时间戳取进程本地时区；默认并发 8，TPM 有效额度 100000 × 0.9 = 90000 tokens/分钟。
 > 调度进程启动时会先计算到当日 `RR_UPDATE_HOUR`:00 的等待秒数；若启动时刻已过该触发点则等待 0 秒、立即执行一次。
 >
-> **每轮的终止线由 `next_trigger(触发时刻, RR_UPDATE_HOUR)` 给出，即严格晚于当前时刻的下一个每日触发点**，绝不能用「任务完成时刻 + 1 天」推算——一轮若跨日、且在次日触发点前结束（例如 4 号 18:00 启动、5 号 16:00 才收尾），旧算法会把下一触发点排到 6 号 18:00，直接跳过 5 号。
+> **每轮的终止线由 `next_trigger(触发时刻, RR_UPDATE_HOUR)` 给出，即严格晚于当前时刻的下一个每日触发点**，不按「任务完成时刻 + 1 天」推算。
 >
 > 到触发点时：
 > 1. 上一轮已结束 → 直接开启当天轮次；
@@ -312,7 +314,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 > 3. 日期一律按**触发时刻**重新取 `YYYYMMDD000000`，绝不沿用上一轮日期；
 > 4. 当天文件未就绪时按 `RR_RETRY_INTERVAL_SECONDS` 重试，但重试窗口不超过本轮终止线，到点即放手，不挤占下一天。
 >
-> **阶段一缓冲截止**：每轮另算 `stage1_deadline_at = trigger − RR_STAGE1_BUFFER_HOURS`，作为绝对时刻透传给 `DialogueAnalyzer`，由它换算成「从现在起还剩多少秒」的 `StageDeadline`。默认缓冲 4h + 18:00 触发 ⇒ **14:00 结束阶段一单条处理**，14:00~18:00 留给阶段二。它不再从「本轮启动时刻」起算，因此重启、补跑、跨日都对齐到同一绝对时刻；14:00 之后才启动的轮次阶段一剩余秒数为 0，不消费新行。
+> **阶段一缓冲截止**：每轮另算 `stage1_deadline_at = trigger − RR_STAGE1_BUFFER_HOURS`，作为绝对时刻透传给 `DialogueAnalyzer`，由它换算成「从现在起还剩多少秒」的 `StageDeadline`。它不再从「本轮启动时刻」起算，因此重启、补跑、跨日都对齐到同一绝对时刻；绝对截止时刻之后才启动的轮次阶段一剩余秒数为 0，不消费新行。
 >
 > **输入长度约束**：阶段二分段 / 分层归纳的动态装桶、阶段一单条对话裁剪，统一按 `min(RR_MODEL_CONTEXT_WINDOW, RR_MODEL_MAX_INPUT_TOKENS)` 计算（默认 16384），详见第 4.1 节。
 >
@@ -342,7 +344,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 
 > 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_BUFFER_HOURS` ∈ [0, 24)；`RR_STAGE1_DEADLINE_SECONDS` / `RR_STAGE2_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_INPUT_TOKENS` ≥ 0（0 = 关闭输入硬顶），启用时须 > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
 
-> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果改由本地 SQLite 文件存储（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
+> 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果存本地 SQLite 文件（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
 
 > 上游数据文件（属外部依赖）：当日待处理文件 `F09174{YYYYMMDD}{HHMMSS}.csv` 位于 `RR_REMOTE_INPUT_DIR`，由上游按命名契约投放。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`SftpGateway.fetch_daily()` 返回 `False`，`DailyScheduler` 每 `RR_RETRY_INTERVAL_SECONDS`（默认 600 秒）重试，当日不生成 WA0233 / WA0235。属外部依赖，不填臆造取值。
 
@@ -367,9 +369,9 @@ python -m unittest discover -s tests -v
 
 覆盖：输入 6 列契约与 `\N` 归一化、WA0233 八列无表头 / 脱敏 / 顺序 / 空输入、WA0235 三段格式与样例复算、标签本地对齐、远端当天唯一文件发现、文件名戳唯一、SQLite checkpoint 续跑与物化、本地 SQLite 汇总库建表写入、查询 API 的写→读闭环（日期归一化 / 占比反向解析 / 跨业务加权 / NDJSON 协议 / 两个路由 / 库内保留期），以及**最关键的「阶段一截止后部分交付 → 回传 WA0233 → 阶段二仍执行并入库回传 WA0235」全链路回归**（用极短 deadline + 假客户端离线模拟 10 万条跑不完的情形）。
 
-`tests/test_scheduler.py` 覆盖调度抢占：`next_trigger` 在跨日完成场景下仍指向当天 18:00（旧算法的漏跑回归）、18:00 到点时终止上一轮并开启当天轮次、两轮正常完成时不在同一天重复跑、`AbortSignal` 在 SFTP / 回传边界生效、**处理途中被抢占后不物化 WA0233 且不回传任何文件**，以及每轮阶段一截止时刻为 14:00 的断言。
+`tests/test_scheduler.py` 覆盖调度抢占：`next_trigger` 在跨日完成场景下仍指向当天 18:00、18:00 到点时终止上一轮并开启当天轮次、两轮正常完成时不在同一天重复跑、`AbortSignal` 在 SFTP / 回传边界生效、**处理途中被抢占后不物化 WA0233 且不回传任何文件**，以及每轮阶段一截止时刻为 14:00 的断言。
 
-`tests/test_buffer_and_context.py` 覆盖本次两项改动：缓冲时间倒推的绝对截止（18:00 − 4h = 14:00）、旧键 `20 → 4` 自动换算、`--once` 退化为 20h 固定上限、绝对时刻 / 演练秒数 / 固定上限三者的优先级、14:00 后启动剩余秒数为 0；以及输入硬上限：`min(context_window, max_input_tokens)` 生效、下限保护不反超硬顶、超长单条被裁剪、**分段 + 多层归纳全链路实际发出的每条 prompt 粗估均 ≤ 16384**、`max_input_tokens=0` 可关闭约束。
+`tests/test_buffer_and_context.py` 覆盖：缓冲时间倒推的绝对截止（18:00 − 4h = 14:00）、旧键 `20 → 4` 自动换算、`--once` 退化为 20h 固定上限、绝对时刻 / 演练秒数 / 固定上限三者的优先级、14:00 后启动剩余秒数为 0；以及输入硬上限：`min(context_window, max_input_tokens)` 生效、下限保护不反超硬顶、超长单条被裁剪、**分段 + 多层归纳全链路实际发出的每条 prompt 粗估均 ≤ 16384**、`max_input_tokens=0` 可关闭约束。
 
 全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
 

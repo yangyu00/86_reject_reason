@@ -48,7 +48,7 @@ class NextTriggerTest(unittest.TestCase):
         self.assertEqual((target - finished).total_seconds(), 7200.0)
 
     def test_old_buggy_formula_skips_a_day(self):
-        """记录旧实现的错误结果，防止有人改回「完成时刻 + 1 天」。"""
+        """断言「完成时刻 + 1 天」推算会跨过当天触发点。"""
         finished = datetime(2026, 12, 5, 16, 0, 0)
         old = (finished + timedelta(days=1)).replace(
             hour=HOUR, minute=0, second=0, microsecond=0
