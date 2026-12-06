@@ -24,11 +24,11 @@ from reject_reason.api.parsing import (
     stats_str2dict,
 )
 from reject_reason.api.query_service import (
-    get_infos,
-    get_origin_data,
+    get_summaries,
+    load_summary_payload,
     match_business_type,
 )
-from reject_reason.api.streaming import generate_msg, nd_json_faker
+from reject_reason.api.streaming import generate_msg, iter_ndjson_lines
 from reject_reason.infra.sqlite_repository import ResultRepository
 from reject_reason.models import SummaryRecord
 from reject_reason.services.summarizer import BusinessSummarizer
@@ -123,12 +123,12 @@ class QueryServiceTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_hyphenated_date_hits_the_eight_digit_rows(self):
-        rows = asyncio.run(get_infos(self.settings, "2026-12-01"))
+        rows = asyncio.run(get_summaries(self.settings, "2026-12-01"))
         self.assertEqual(len(rows), 2)
         self.assertEqual({row[0] for row in rows}, {"流量包", "宽带新装"})
 
     def test_echo_all_merges_businesses_by_weighted_counts(self):
-        stats, rec = asyncio.run(get_origin_data(self.settings, "2026-12-01"))
+        stats, rec = asyncio.run(load_summary_payload(self.settings, "2026-12-01"))
         self.assertEqual(set(rec), {"流量包", "宽带新装"})
         self.assertEqual(rec["流量包"], "流量包建议")
         # 流量包 4 条(3/1) + 宽带新装 6 条(6/0) → 短秒挂机 9、表示流量够用 1
@@ -138,14 +138,14 @@ class QueryServiceTest(unittest.TestCase):
 
     def test_echo_one_uses_exact_stored_percent(self):
         stats, rec = asyncio.run(
-            get_origin_data(self.settings, "20261201", "流量包")
+            load_summary_payload(self.settings, "20261201", "流量包")
         )
         self.assertEqual(stats, {"短秒挂机": 75.0, "表示流量够用": 25.0})
         self.assertEqual(rec, {"流量包": "流量包建议"})
 
     def test_missing_table_returns_empty_not_error(self):
         empty = replace(Settings(), local_output_dir=self.root / "empty")
-        self.assertEqual(asyncio.run(get_infos(empty, "2026-12-01")), [])
+        self.assertEqual(asyncio.run(get_summaries(empty, "2026-12-01")), [])
 
     def test_business_type_matching_uses_settings_whitelist(self):
         self.assertEqual(
@@ -179,7 +179,7 @@ class QueryServiceTest(unittest.TestCase):
 class StreamingTest(unittest.TestCase):
     def test_ndjson_lines_are_complete_json(self):
         async def collect():
-            return [line async for line in nd_json_faker("请指定查询日期", msg_type=5, think=False)]
+            return [line async for line in iter_ndjson_lines("请指定查询日期", msg_type=5, think=False)]
 
         lines = asyncio.run(collect())
         self.assertTrue(lines)
@@ -252,7 +252,7 @@ class WebRouteTest(unittest.TestCase):
     def test_health(self):
         resp = self.client.get("/api/health")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["abtext_rows"], 1)
+        self.assertEqual(resp.json()["summary_rows"], 1)
 
     def test_echo_all_streams_ndjson(self):
         resp = self.client.post(

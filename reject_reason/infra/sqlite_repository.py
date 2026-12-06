@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS "daily_rejection_summary" (
 """
 
 CREATE_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS "idx_abtext_date_type" ON "daily_rejection_summary" ("date", "type")
+CREATE INDEX IF NOT EXISTS "idx_daily_rejection_summary_date_type" ON "daily_rejection_summary" ("date", "type")
 """
 
 INSERT_SQL = (
@@ -93,7 +93,7 @@ class ResultRepository:
         return written
 
     # ---- 读侧：查询 API 使用 ----
-    def query_infos(
+    def query_summaries(
         self, recall_date: str, retrieval_type: str | None = None
     ) -> list[tuple[str, int, str]]:
         """按日期（8 位 YYYYMMDD）取汇总行；表不存在时返回空列表而非抛错。"""

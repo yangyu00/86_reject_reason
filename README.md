@@ -262,7 +262,7 @@ usable = min(
 | number | INTEGER | NOT NULL |
 | text | TEXT | NOT NULL（存 `body`，不含 `日期\t业务类型\t` 前缀） |
 
-索引 `idx_abtext_date_type ON "daily_rejection_summary" ("date", "type")`；写入列序 `(date, type, number, text)`；连接开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=30000`。
+索引 `idx_daily_rejection_summary_date_type ON "daily_rejection_summary" ("date", "type")`；写入列序 `(date, type, number, text)`；连接开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=30000`。
 
 **文件名正则**
 
@@ -392,7 +392,7 @@ python -m unittest discover -s tests -v
 
 全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；需先装 `aiohttp` / `paramiko`，装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试。
 
-成功信号：`python -m unittest discover -s tests -v` 退出码为 0、输出 `OK`，全量 **114 项全绿**。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0、输出 `OK`，全量 **114 项全绿**。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `summary_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
 
 > 样例口径：`io_samples/WA023520261122042929.txt` 由维护方手动调整，分布块第 12 行的**行尾填充空格被裁剪**，宽 83 而非基准 101。该样例是契约基准，测试以首行推导基准宽度，校验「不超过基准 + 左侧 60 字符标签区 / 分隔 / 行尾百分比结构完整」，并额外验证读侧 `stats_str2dict` 能从真实样例分布块还原占比。写侧 `BusinessSummarizer._distribution` 仍输出恒 101 字符行，两者兼容；请勿把样例改回去。
 
@@ -412,7 +412,7 @@ python -m unittest discover -s tests -v
 
 | 契约 | 写侧 | 读侧 |
 | --- | --- | --- |
-| 表结构 | `daily_rejection_summary(date, type, number, text)` | `get_infos` 取 `type, number, text`，按 `date` 过滤 |
+| 表结构 | `daily_rejection_summary(date, type, number, text)` | `query_summaries` 取 `type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
 | 占比行 | `f"{label:<60} {percent:^40}\n"`（基准 101 字符；行尾填充空格允许被裁剪，见第 9 节样例口径） | 按行尾 `xx.xx%` 正则取标签，不依赖总宽度 |
 

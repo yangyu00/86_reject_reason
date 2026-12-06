@@ -17,14 +17,14 @@ from pydantic import BaseModel, Field
 
 from ..infra.sqlite_repository import ResultRepository
 from .date_extract import get_date
-from .query_service import get_origin_data, match_business_type
-from .streaming import NDJSON_MEDIA_TYPE, generate_msg, nd_json_faker
+from .query_service import load_summary_payload, match_business_type
+from .streaming import NDJSON_MEDIA_TYPE, generate_msg, iter_ndjson_lines
 
 if TYPE_CHECKING:
     from ..settings import Settings
 
 
-class Args(BaseModel):
+class EchoRequest(BaseModel):
     user_query: str = Field(
         default="",
         description="用户问话",
@@ -48,7 +48,7 @@ def create_app(settings: "Settings"):
 
     def _empty_stream(text: str):
         return StreamingResponse(
-            nd_json_faker(text, msg_type=5, think=False),
+            iter_ndjson_lines(text, msg_type=5, think=False),
             media_type=NDJSON_MEDIA_TYPE,
         )
 
@@ -58,25 +58,27 @@ def create_app(settings: "Settings"):
         return {
             "code": 200,
             "db_path": str(settings.sqlite_path),
-            "abtext_rows": repo.count_rows(),
+            "summary_rows": repo.count_rows(),
             "business_types": sorted(settings.allowed_business_types),
         }
 
     @app.post("/api/rejectReasonEchoAll")
-    async def reject_reason_echo_all(args: Args):
+    async def reject_reason_echo_all(args: EchoRequest):
         recall_date = await get_date(args.user_query, _client())
         if not recall_date:
             return _empty_stream("请指定查询日期")
-        stats_info_dict, rec_info_dict = await get_origin_data(settings, recall_date)
-        if not stats_info_dict and not rec_info_dict:
+        reason_stats, suggestions_by_type = await load_summary_payload(
+            settings, recall_date
+        )
+        if not reason_stats and not suggestions_by_type:
             return _empty_stream(f"{recall_date} 暂无汇总数据")
         return StreamingResponse(
-            generate_msg(stats_info_dict, rec_info_dict),
+            generate_msg(reason_stats, suggestions_by_type),
             media_type=NDJSON_MEDIA_TYPE,
         )
 
     @app.post("/api/rejectReasonEchoOne")
-    async def reject_reason_echo_one(args: Args):
+    async def reject_reason_echo_one(args: EchoRequest):
         recall_date = await get_date(args.user_query, _client())
         retrieval_type = match_business_type(
             args.user_query, settings.allowed_business_types
@@ -86,13 +88,13 @@ def create_app(settings: "Settings"):
             return _empty_stream(
                 f"请同时指定查询日期和业务类型，业务类型包括：{types_text}"
             )
-        stats_info_dict, rec_info_dict = await get_origin_data(
+        reason_stats, suggestions_by_type = await load_summary_payload(
             settings, recall_date, retrieval_type
         )
-        if not stats_info_dict and not rec_info_dict:
+        if not reason_stats and not suggestions_by_type:
             return _empty_stream(f"{recall_date} / {retrieval_type} 暂无汇总数据")
         return StreamingResponse(
-            generate_msg(stats_info_dict, rec_info_dict, md_form=True),
+            generate_msg(reason_stats, suggestions_by_type, md_form=True),
             media_type=NDJSON_MEDIA_TYPE,
         )
 

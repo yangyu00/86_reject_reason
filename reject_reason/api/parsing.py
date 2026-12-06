@@ -45,13 +45,13 @@ def split_body(text: str) -> tuple[str, str]:
     """拆成「占比分布块 / 优化建议块」；格式不符抛 ValueError 由调用方跳过。"""
     if not isinstance(text, str) or SEPARATOR not in text:
         raise ValueError("汇总正文缺少 80 个等号分隔符")
-    stats_info, rec_info = text.split(SEPARATOR, 1)
-    return stats_info, rec_info.strip()
+    stats_text, suggestion = text.split(SEPARATOR, 1)
+    return stats_text, suggestion.strip()
 
 
-def stats_str2dict(stats_info_str: str) -> dict[str, float]:
-    stats_info_dict: dict[str, float] = {}
-    for reason_str in (stats_info_str or "").splitlines():
+def stats_str2dict(stats_text: str) -> dict[str, float]:
+    reason_stats: dict[str, float] = {}
+    for reason_str in (stats_text or "").splitlines():
         line = reason_str.strip()
         if not line:
             continue
@@ -68,31 +68,31 @@ def stats_str2dict(stats_info_str: str) -> dict[str, float]:
         except ValueError:
             logger.warning("占比非法: %r", line)
             continue
-        stats_info_dict[label] = stats_info_dict.get(label, 0.0) + percent
-    return stats_info_dict
+        reason_stats[label] = reason_stats.get(label, 0.0) + percent
+    return reason_stats
 
 
-def percent2number(stats_info_dict: dict[str, float], number: int) -> dict[str, int]:
+def percent2number(reason_stats: dict[str, float], number: int) -> dict[str, int]:
     """按该业务当日明细条数，把占比还原成条数，供跨业务加权汇总。
 
     库里只存每业务占比而非全量明细，用 ``round`` 减小取整误差；结果仍是近似值。
     """
     return {
         key: round(int(number) * value * 0.01)
-        for key, value in stats_info_dict.items()
+        for key, value in reason_stats.items()
     }
 
 
 def number2percent(
-    stats_info_dict: dict[str, float], decimal_places: int = 2
+    reason_stats: dict[str, float], decimal_places: int = 2
 ) -> dict[str, float]:
     """条数 → 总体占比（保留 N 位小数）；全零输入返回空字典。"""
-    total = sum(stats_info_dict.values())
+    total = sum(reason_stats.values())
     if total <= 0:
         return {}
     return {
         key: round((value / total) * 100, decimal_places)
-        for key, value in stats_info_dict.items()
+        for key, value in reason_stats.items()
     }
 
 

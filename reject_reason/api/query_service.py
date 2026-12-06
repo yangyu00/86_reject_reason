@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def get_infos(
+async def get_summaries(
     settings: "Settings", retrieval_date: str, retrieval_type: str | None = None
 ) -> list[tuple[str, int, str]]:
     date_str = normalize_date(retrieval_date)
@@ -35,7 +35,7 @@ async def get_infos(
         logger.warning("无法识别查询日期: %r", retrieval_date)
         return []
     return await asyncio.to_thread(
-        ResultRepository(settings.sqlite_path).query_infos, date_str, retrieval_type
+        ResultRepository(settings.sqlite_path).query_summaries, date_str, retrieval_type
     )
 
 
@@ -47,7 +47,7 @@ def match_business_type(user_query: str, allowed: frozenset | set) -> str | None
     return None
 
 
-async def get_origin_data(
+async def load_summary_payload(
     settings: "Settings",
     retrieval_date: str,
     retrieval_type: str | None = None,
@@ -57,28 +57,30 @@ async def get_origin_data(
     未指定业务类型：各业务按 ``number`` 加权还原成条数后汇总，再算总体占比（近似）。
     指定业务类型：直接使用库里存的该业务百分比（精确，不经二次换算）。
     """
-    all_infos = await get_infos(settings, retrieval_date, retrieval_type)
-    stats_info_dict: dict[str, float] = {}
-    rec_info_dict: dict[str, str] = {}
+    all_summaries = await get_summaries(settings, retrieval_date, retrieval_type)
+    reason_stats: dict[str, float] = {}
+    suggestions_by_type: dict[str, str] = {}
 
-    if retrieval_type is None and len(all_infos) >= 1:
+    if retrieval_type is None and len(all_summaries) >= 1:
         all_stats_list: list[dict[str, int]] = []
-        for pro_type, number, text in all_infos:
+        for pro_type, number, text in all_summaries:
             try:
-                one_stats_info, one_rec_info = split_body(text)
-                all_stats_list.append(percent2number(stats_str2dict(one_stats_info), number))
-                rec_info_dict[pro_type] = one_rec_info
+                one_stats_text, one_suggestion = split_body(text)
+                all_stats_list.append(
+                    percent2number(stats_str2dict(one_stats_text), number)
+                )
+                suggestions_by_type[pro_type] = one_suggestion
             except Exception as exc:
                 logger.exception("分解数据失败，跳过该业务: %s", exc)
-        stats_info_dict = number2percent(merge_stats(all_stats_list))
+        reason_stats = number2percent(merge_stats(all_stats_list))
 
-    elif retrieval_type is not None and len(all_infos) == 1:
+    elif retrieval_type is not None and len(all_summaries) == 1:
         try:
-            pro_type, _number, text = all_infos[0]
-            stats_info, rec_info = split_body(text)
-            stats_info_dict = stats_str2dict(stats_info)
-            rec_info_dict[pro_type] = rec_info
+            pro_type, _number, text = all_summaries[0]
+            stats_text, suggestion = split_body(text)
+            reason_stats = stats_str2dict(stats_text)
+            suggestions_by_type[pro_type] = suggestion
         except Exception as exc:
             logger.exception("分解数据失败: %s", exc)
 
-    return stats_info_dict, rec_info_dict
+    return reason_stats, suggestions_by_type

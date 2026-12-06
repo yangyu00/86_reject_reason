@@ -13,7 +13,7 @@ from typing import AsyncIterator
 NDJSON_MEDIA_TYPE = "application/x-ndjson"
 
 
-def nd_json_line(content: str, *, msg_type: int, think: bool) -> str:
+def ndjson_line(content: str, *, msg_type: int, think: bool) -> str:
     envelope = {
         "code": 200,
         "message": "成功",
@@ -22,46 +22,46 @@ def nd_json_line(content: str, *, msg_type: int, think: bool) -> str:
     return json.dumps(envelope, ensure_ascii=False) + "\n"
 
 
-async def nd_json_faker(
+async def iter_ndjson_lines(
     text: str, *, msg_type: int = 4, think: bool = True, chunk_size: int = 24
 ) -> AsyncIterator[str]:
     payload = text or ""
     step = max(1, chunk_size)
     for start in range(0, len(payload), step):
-        yield nd_json_line(payload[start : start + step], msg_type=msg_type, think=think)
+        yield ndjson_line(payload[start : start + step], msg_type=msg_type, think=think)
 
 
-def render_stats_table(stats_info_dict: dict[str, float]) -> str:
+def render_stats_table(reason_stats: dict[str, float]) -> str:
     headers = ["拒绝原因", "占比(%)"]
     table = f"| {headers[0]} | {headers[1]} |\n"
     table += f"| {'-' * len(headers[0])} | {'-' * len(headers[0])} |\n"
-    for key, value in stats_info_dict.items():
+    for key, value in reason_stats.items():
         table += f"| {key} | {value} |\n"
     return table
 
 
 async def generate_msg(
-    stats_info_dict: dict[str, float],
-    rec_info_dict: dict[str, str],
+    reason_stats: dict[str, float],
+    suggestions_by_type: dict[str, str],
     md_form: bool = False,
 ) -> AsyncIterator[str]:
     """组合「占比 → 建议」两段流。"""
     if md_form:
-        async for line in nd_json_faker(
-            render_stats_table(stats_info_dict), msg_type=4, think=True
+        async for line in iter_ndjson_lines(
+            render_stats_table(reason_stats), msg_type=4, think=True
         ):
             yield line
     else:
-        yield nd_json_line(
-            json.dumps(stats_info_dict, ensure_ascii=False), msg_type=4, think=True
+        yield ndjson_line(
+            json.dumps(reason_stats, ensure_ascii=False), msg_type=4, think=True
         )
 
-    if not rec_info_dict:
+    if not suggestions_by_type:
         # 无建议数据时也给出一个正式态收尾，避免流里只有思考态
-        yield nd_json_line("", msg_type=5, think=False)
+        yield ndjson_line("", msg_type=5, think=False)
         return
 
-    for rec_key, rec_value in rec_info_dict.items():
-        yield nd_json_line(f"**{rec_key}**", msg_type=5, think=False)
-        async for line in nd_json_faker(f"{rec_value}\n\n", msg_type=5, think=False):
+    for business_type, suggestion in suggestions_by_type.items():
+        yield ndjson_line(f"**{business_type}**", msg_type=5, think=False)
+        async for line in iter_ndjson_lines(f"{suggestion}\n\n", msg_type=5, think=False):
             yield line
