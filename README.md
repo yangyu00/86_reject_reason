@@ -16,17 +16,21 @@
 | 10 万条跑不完 | **缓冲时间倒推的阶段一截止**：「下一个触发点 − 缓冲」到点即停止单条处理，用已处理部分生成 WA0233 → 立即回传 → **无条件进入阶段二**；调度层的每日触发抢占优先于该截止 |
 | 输入长度 | **动态装桶取 `min(context_window, max_input_tokens)`**：模型标称 32K、服务端单次输入只收 16K 时按 16K 封顶，极端长文本自动裁剪，不再发出超限请求 |
 | 单条处理成本 | **一次调用**直接出 `label_idx` + 分析过程，标签对齐为本地纯函数 |
-| 10 万条内存 | SQLite checkpoint 边处理边落盘，`ORDER BY row_no` 流式物化，内存恒定 |
-| 中间文件 | 分段建议与分层归纳都在内存完成 |
+| 10 万条内存 | SQLite checkpoint 边处理边落盘（WAL + `mark_batch` 一次事务），`ORDER BY row_no` 流式物化，内存恒定 |
+| 输入解析 | 阶段一**完整解析输入一遍**：同时计数、缓存待处理行、产出工作项；失败补跑从 checkpoint 缓存取原始记录，不回读输入 |
+| 阶段二明细 | WA0233 只读一遍：统计占比 + 按业务溢出到临时 spool；之后流式分块消费，内存只随在途任务数，不再全量驻留 |
+| 阶段二并发 | 所有业务共用一个有界任务池，单条完成即补位，消除「凑满一批才发、等最慢那条」的队头阻塞 |
 | 目录命名 | `inbox/`；`output/` |
 | 阶段二统计 | 标准库 `csv` + `Counter` 流式统计 |
 | 多业务文件名 | 一次分配互不冲突的秒戳，零覆盖 |
 | 回传 | 拆成两次：WA0233 阶段一结束即传；WA0235 阶段二结束再传，失败还会补传 |
 | 远端取数 | 按「当天日期 + 命名契约」发现**当天唯一**待处理文件，精确名优先 |
-| 并发 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流 |
+| 并发 | `max_concurrency` 全局信号量 + TPM 滑动窗口限流（额度不足时锁外等待，结算可提前唤醒） |
+| 每日必有产物 | 阶段一异常 / 0 行 / LLM 全挂 / 阶段二异常，都补 0 行 WA0233 + 占位 WA0235 再回传；抢占时仍不落盘 |
+| 磁盘有界 | 保留期清理覆盖中断残留 `.part` / `.tmp` / `-wal` / `-shm`；容器日志轮转、归档日志裁剪、输入缓存即时释放 |
 | 凭据 | `.gitignore` 与 `.dockerignore` 均已忽略 `.env` |
 
-阶段一状态由单一 `output/.state/stage1_YYYYMMDD.db` 持久化：已完成行同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。
+阶段一状态由单一 `output/.state/stage1_YYYYMMDD.db` 持久化：已完成行同日重跑跳过模型调用不重复计费；失败行带 `attempts` 做有限补跑，剩余行留档供续跑，且**绝不阻塞当日交付**。同库另存本轮待处理行的原始 6 列（`stage1_input`），补跑直接取回，不必重新解析 F0917。
 
 ---
 
@@ -90,6 +94,8 @@
 
 ## 4. 核心机制：缓冲时间倒推的阶段一截止
 
+> 本节时间线按部署值 `RR_UPDATE_HOUR=18` 举例；**代码默认值是 19**，由 `.env` / 环境变量覆盖，两者不冲突。
+
 > **两级时间线**（优先级从高到低）：
 > 1. **每日 `RR_UPDATE_HOUR`:00 硬触发**：到点无条件 `cancel` 上一轮并置 `AbortSignal`，
 >    各阶段边界（模型批次、WA0233 物化、WA0235 写盘、入库、SFTP 取数与回传）
@@ -107,8 +113,7 @@
    │
    ├─ 逐批从输入流取行（惰性，不预读全量）
    ├─ 每条：wait_for(单次模型调用, timeout=min(剩余时间, RR_MODEL_TIMEOUT_SECONDS+5))
-   ├─ 成功 → checkpoint.mark_done(row_no)     ← 边跑边落盘
-   ├─ 失败 → checkpoint.mark_failed(row_no)
+   ├─ 每批结果 → checkpoint.mark_batch(done, failed)  ← 一次事务边跑边落盘
    └─ 每批前后检查 deadline.expired()
           │
           ├─ 未到期 → 继续下一批；结束后做有限轮失败补跑（同样受截止约束）
@@ -291,7 +296,7 @@ RR_STAGE1_BUFFER_HOURS=2 python -m reject_reason   # 缓冲 2h：16:00 结束阶
 python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 ```
 
-> 容器前置：`./run.sh` 执行 `docker run`，默认镜像名 `86_reject_reason:runtime`（`run.sh` 中 `IMAGE` 的默认值）；仓库提供 `Dockerfile`，但不含可直接 `docker load` 的镜像包，镜像须自行按 `how_to_run.txt` 第 6 节构建或由部署环境提供，否则 `./run.sh` 因镜像不存在而失败。不经容器时，安装 `requirements.txt` 后可直接用上面的 `python -m reject_reason ...` 命令启动。镜像责任人：<待指定>。
+> 容器前置：`./run.sh` 执行 `docker run`，默认镜像名 `86_reject_reason:runtime`（`run.sh` 中 `IMAGE` 的默认值）；仓库提供 `Dockerfile`，但不含可直接 `docker load` 的镜像包，镜像须自行按 `how_to_run.txt` 第 5 节构建或由部署环境提供，否则 `./run.sh` 因镜像不存在而失败。不经容器时，安装 `requirements.txt` 后可直接用上面的 `python -m reject_reason ...` 命令启动。镜像责任人：<待指定>。
 
 另有参数：`--port`（server 端口，优先级 `--port` > `RR_SERVER_PORT` > `PORT` > 默认 `20087`）、`--log-level INFO`（日志级别，默认 INFO）、`--env-file PATH`（指定 .env 路径，默认读项目根目录的 .env）、`--no-env-file`（完全忽略 .env，只使用进程环境变量）。
 
@@ -300,6 +305,8 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 `run.sh` 固定容器名 `--name 86_reject_reason`（可用 `CONTAINER_NAME` 覆盖），后台模式不加 `--rm`；启动后按 `STARTUP_CHECK_SECONDS`（默认 3 秒）做秒退自检，失败时保留容器并把日志归档到 `output/run.log`（`RR_RUN_LOG` 可覆盖）。`./run.sh logs` 跟踪日志，`./run.sh stop` 归档日志后删除容器；再次启动会自动归档并清理上次退出的容器。
 
 `--all` 会拉起两个独立进程：`--serve --host 0.0.0.0 --port <PORT>` 与常驻每日调度；父进程负责联动看护，任一退出或收到 SIGINT/SIGTERM 就停止另一个。两个进程共享同一份 `output/results.db`。
+
+> **长驻自愈与日志有界**（`run.sh`）：后台的长驻模式（`all` / `serve` / `schedule`）带 `--restart unless-stopped`，进程意外退出由 Docker 拉起，启动自检会读 `RestartCount` 告警崩溃循环；同时加 `--log-opt max-size=10m --log-opt max-file=3` 限制容器 json-file 日志，`output/run.log` 超过 20 MiB 只保留最近一半。可分别用 `RESTART_POLICY` / `DOCKER_LOG_LIMIT=0` / `DOCKER_LOG_MAX_SIZE` / `DOCKER_LOG_MAX_FILE` / `RUN_LOG_MAX_BYTES` 调整；`--log-opt` 只对默认 `json-file` 驱动生效。一次性模式不加重启策略。
 
 `.env` 由标准库加载，进程里已有的同名环境变量优先；`--once` 与每日调度模式下缺 6 个必填凭据时 `Settings.validate()` 报错退出（退出码 2），不会带空配置静默运行；`--serve` 只校验 3 项 `RR_MODEL_*`；`--cleanup-only` 以 `strict=False` 校验，不要求外部凭据。
 
@@ -329,7 +336,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 阶段一缓冲 | `RR_STAGE1_BUFFER_HOURS` / `RR_STAGE1_DEADLINE_SECONDS` | `4` / `0`（18:00 − 4h = 14:00 结束单条处理；秒级项 >0 时改为从启动算 N 秒用于演练） |
 | 模型输入上限 | `RR_MODEL_MAX_INPUT_TOKENS` / `RR_MODEL_CONTEXT_WINDOW` | `16384` / `32768`（动态装桶取 `min`） |
 | 失败补跑 | `RR_STAGE1_RETRY_ROUNDS` / `RR_STAGE1_RETRY_INTERVAL_SECONDS` | `2` / `15` |
-| 阶段二 | `RR_STAGE2_DEADLINE_SECONDS` | `0`（不限，异常降级） |
+| 阶段二 | 无独立硬截止 | 异常降级兜底，不阻断入库与回传 |
 | 调度 | `RR_UPDATE_HOUR` / `RR_RETRY_INTERVAL_SECONDS` | `19` / `600`（本部署 `.env` 为 `18`） |
 | 抢占收尾 | `CANCEL_SETTLE_SECONDS`（`scheduler.py` 常量） | `5`（被 cancel 轮次的最长等待，超时直接开新轮） |
 | 并发 | `RR_MAX_CONCURRENCY` | `8` |
@@ -340,9 +347,9 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 保留期 | `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` |
 | 查询 API / 一键启动 | `--serve` / `--all` / `--host` / `RR_SERVER_PORT`（兼容 `PORT`）/ `pip install -e ".[web]"` | 不开 / `run.sh` 默认开 / `0.0.0.0` / `20087` |
 
-完整列表与取值范围见 `.env.example`；`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
+完整列表与取值范围见 `.env.example`；`Settings.from_env()` 用一张声明表集中读取环境变量（字段名 / 键 / 类型 / 默认值只写一次），`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。原先定义但从未生效的 `RR_STAGE2_DEADLINE_SECONDS` 已移除；旧 `.env` 里若仍保留该键会被安全忽略。
 
-> 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_BUFFER_HOURS` ∈ [0, 24)；`RR_STAGE1_DEADLINE_SECONDS` / `RR_STAGE2_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_INPUT_TOKENS` ≥ 0（0 = 关闭输入硬顶），启用时须 > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
+> 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_BUFFER_HOURS` ∈ [0, 24)；`RR_STAGE1_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_INPUT_TOKENS` ≥ 0（0 = 关闭输入硬顶），启用时须 > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
 
 > 外部凭据（属外部依赖）：`RR_SFTP_HOST` / `RR_SFTP_USER` / `RR_SFTP_PASSWORD` / `RR_MODEL_NAME` / `RR_MODEL_BASE_URL` / `RR_MODEL_KEY` 共 6 项，`.env.example` 中仅给出占位值。汇总结果存本地 SQLite 文件（默认 `output/results.db`，可用 `RR_SQLITE_DB_PATH` 指定），无需数据库主机 / 账号 / 密码。`--serve` 属例外：纯查询只读本地库，只需 3 项 `RR_MODEL_*`。获取渠道：<待部署环境提供>；责任人：<待指定>；缺失行为：`--once` 与每日调度模式下 `Settings.validate()` 抛 `ConfigurationError`，进程退出码 2；`--serve` 仅在 3 项 `RR_MODEL_*` 有缺失时抛该错误；`--cleanup-only` 不校验凭据。
 
@@ -356,7 +363,11 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 - **阶段二模型失败**：该批建议降级为空，最终写「（本业务当日优化建议生成失败，请人工复核）」，WA0235 仍生成、仍入库、仍回传。
 - **单个业务入库失败**：只记日志，其余业务继续；整体入库异常也不阻断回传。
 - **WA0233 回传失败**：记日志后继续阶段二；`upload_summaries(include_detail=True)` 会补传 WA0233。
-- **阶段二异常**：`Pipeline` 捕获后仍扫描磁盘上已生成的 WA0235 并回传。
+- **阶段一异常 / 0 行 / LLM 全挂**：降级为「0 行」结果，补 0 字节 WA0233 与同构占位 WA0235 后照常回传；`metrics` 记 `fallback_outputs` / `stage1_error` / `stage2_error`，不伪造明细、不入库占位业务。详见第 13 节。
+- **阶段二异常**：`Pipeline` 捕获后按兜底产物继续回传。
+- **回传拿不到文件**：网关抛 `FileNotFoundError` 而不是返回 0，`_safe` 如实记成失败并触发补传，指标不再出现「0 文件却显示上传成功」。
+- **TPM 额度不足**：等待发生在锁外；期间其它请求仍可结算、退还额度并唤醒等待者，不会把整批并发串行化。
+- **阶段二某段请求慢**：任务池单条完成即补位，慢请求只占一个槽位，不再拖住同批其它请求。
 - **原子性**：取数 `.part`、明细 `.tmp`、回传 `.tmp` + `rename`，下游不会读到半文件。
 
 ---
@@ -373,9 +384,17 @@ python -m unittest discover -s tests -v
 
 `tests/test_buffer_and_context.py` 覆盖：缓冲时间倒推的绝对截止（18:00 − 4h = 14:00）、旧键 `20 → 4` 自动换算、`--once` 退化为 20h 固定上限、绝对时刻 / 演练秒数 / 固定上限三者的优先级、14:00 后启动剩余秒数为 0；以及输入硬上限：`min(context_window, max_input_tokens)` 生效、下限保护不反超硬顶、超长单条被裁剪、**分段 + 多层归纳全链路实际发出的每条 prompt 粗估均 ≤ 16384**、`max_input_tokens=0` 可关闭约束。
 
-全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试，未装则自动跳过。
+`tests/test_optimizations.py` 覆盖本轮优化：TPM 限流锁外等待与结算唤醒、checkpoint WAL + 合并事务 + 输入行缓存、阶段一输入完整解析一遍且补跑不回读、阶段二有界任务池（并发上限 / 单条补位 / 结果顺序）、查询日期本地短路、配置声明表与 dataclass 默认值一致性。
 
-成功信号：`python -m unittest discover -s tests -v` 退出码为 0 且输出 `OK`；全量 87 项测试（未装 `fastapi` 时 `WebRouteTest` 的 4 项跳过，实跑 83 项）。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+`tests/test_contracts.py` 的 WA0235 样例测试以当前样例为 golden：由首行推导基准宽度，校验分布块结构 / 降序 / 占比求和，并验证读侧 `stats_str2dict` 能从真实样例分布块（含被裁剪行尾的行）还原占比。
+
+`tests/test_guarantees.py` 覆盖三条硬性保证：LLM 全挂 / 阶段一异常 / 硬截止 0 秒 / 阶段二异常四种极端都必出 WA0233 + WA0235、被抢占仍不落盘、回传指标真实性、4 万条缓存分批与补跑批大小有界、过期临时文件与 WAL 残留清理、连续 40 天目录文件数收敛、调度主循环单次异常自愈。
+
+全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；需先装 `aiohttp` / `paramiko`，装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试。
+
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0、输出 `OK`，全量 **114 项全绿**。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `abtext_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+
+> 样例口径：`io_samples/WA023520261122042929.txt` 由维护方手动调整，分布块第 12 行的**行尾填充空格被裁剪**，宽 83 而非基准 101。该样例是契约基准，测试以首行推导基准宽度，校验「不超过基准 + 左侧 60 字符标签区 / 分隔 / 行尾百分比结构完整」，并额外验证读侧 `stats_str2dict` 能从真实样例分布块还原占比。写侧 `BusinessSummarizer._distribution` 仍输出恒 101 字符行，两者兼容；请勿把样例改回去。
 
 ---
 
@@ -395,7 +414,7 @@ python -m unittest discover -s tests -v
 | --- | --- | --- |
 | 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
-| 占比行 | `f"{label:<60} {percent:^40}\n"` | 取行首标签 + 行尾 `xx.xx%` |
+| 占比行 | `f"{label:<60} {percent:^40}\n"`（基准 101 字符；行尾填充空格允许被裁剪，见第 9 节样例口径） | 按行尾 `xx.xx%` 正则取标签，不依赖总宽度 |
 
 ### 关键实现点
 
@@ -403,13 +422,14 @@ python -m unittest discover -s tests -v
 | --- | --- |
 | 1 | `normalize_date()` 把抽取日期统一成 8 位 `YYYYMMDD`，Prompt 的 OutputFormat 使用同一格式；库里 `date` 无横杠 |
 | 2 | `sqlite3` 同步查询 + `asyncio.to_thread`，复用 `Settings.sqlite_path` |
-| 3 | `ModelClient.complete()` / `DATE_EXTRACT_PROMPT` / `parse_model_json()` |
+| 3 | 问话里写明明确日期时由 `extract_date_locally()` 直接归一化（20xx 开头 + 真实日历校验），**零模型往返**；只有「昨天 / 那天」这类相对表述才走 `ModelClient.complete()` / `DATE_EXTRACT_PROMPT` / `parse_model_json()` |
 | 4 | 业务类型读 `Settings.allowed_business_types`（默认 9 类，`RR_BUSINESS_TYPES` 可配） |
 | 5 | 行尾百分比正则取标签 + 真实累加 |
 | 6 | 全零时返回 `{}`，不触发除零 |
 | 7 | `percent2number` 用 `round()`，不用 `int()` 截断 |
 | 8 | `PRAGMA journal_mode=WAL` + `RetentionPolicy` 按库内 `date` 清理 |
 | 9 | `--serve` 只校验 3 项 `RR_MODEL_*` |
+| 10 | `/api/health` 为同步 `def` 路由，由 FastAPI 放线程池，不占事件循环 |
 
 请求体 `{ "user_query": "..." }`、两个路径、`application/x-ndjson`、以及 `code/message/data{id,type,content,think}` 的行协议：每行一个完整 JSON，以 `\n` 结尾；`code=200`、`message="成功"`、`data.id=1`；`data.type=4` 且 `data.think=True` 为思考态（承载占比统计），`data.type=5` 且 `data.think=False` 为正式回答（承载各业务优化建议）；无建议数据时仍给一条 `type=5 / think=False` 的空内容收尾。
 
@@ -434,8 +454,39 @@ curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
 - **EchoAll 是近似值**：库里只存了每个业务的占比，没有 WA0233 明细行。全量查询是用各业务 `number` 把占比还原成条数、累加后再算总体占比，两次取整会有累计误差，长尾标签更明显。
 - **EchoOne 是精确值**：直接用库里存的该业务百分比，不经二次换算。
 - 要拿到真正精确的全量占比，需要把明细落库（或给 `ABtext` 加一列存原始 Counter），这会改变写侧契约，当前未做。
-- 日期由 LLM 从自然语言中抽取，解析失败会流式返回「请指定查询日期」；接口也接受在 `user_query` 里直接写明日期。
+- 明确日期（`20261201` / `2026-12-01` / `2026年12月1日` 等）本地直接命中，不再等一次模型往返；相对日期仍由 LLM 抽取，解析失败会流式返回「请指定查询日期」。本地匹配比 `normalize_date()` 严格，不会把手机号或策略 id 误判为日期。
 
 ### 数据生命周期
 
 `results.db` 不匹配 `WA0233/WA0235/stage1_` 的文件名正则，文件级清理不覆盖它；`RetentionPolicy` 按库内 `date < cutoff` 删除过期行，`--cleanup-only` 与 `RR_RETENTION_DRY_RUN=true` 同样生效，统计里多一项 `local_sqlite`。
+
+---
+
+## 12. 性能优化要点
+
+| 层面 | 改动前 | 改动后 |
+| --- | --- | --- |
+| TPM 限流 | `acquire()` 持锁 `await sleep(wait)`，等待期间 `settle / acquire / penalize` 全被阻塞 | 锁内只算等待时长，**锁外等待**；`settle()` 退还额度后 `Event` 唤醒等待者 |
+| checkpoint | 每批 `mark_done` + `mark_failed` 各一次 `commit()`（默认 FULL 同步） | 开 WAL + `synchronous=NORMAL`，`mark_batch()` 合并为**一次事务** |
+| 阶段一输入 | 数总数 + 主轮 + 每轮补跑回读，完整解析 3~4 遍 | 一遍扫描同时计数 / 缓存 / 产出；补跑取 `stage1_input` 缓存。仅被硬截止截断时补一次轻量计数 |
+| 阶段二内存 | `lines_by_business` 把所有明细行全量驻留 | WA0233 只读一遍，按业务溢出到临时 spool，之后流式分块消费，内存只随在途任务数 |
+| 阶段二并发 | 业务间串行；批内凑满 `max_concurrency` 才 `gather`，最慢一条拖住整批 | 所有业务共用一个有界任务池，`FIRST_COMPLETED` 单条补位，结果按输入顺序返回 |
+| 查询 API | 任何问话都发起一次模型抽日期；`health()` 是 `async def` 却同步查库 | 明确日期本地短路；`health()` 改同步 `def` 由 FastAPI 放线程池 |
+| 配置与结构 | `from_env()` 四十多行 `integer/decimal` 样板；`complete_checked` 165 行；`PROJECT_ROOT` 两处定义；`RR_STAGE2_DEADLINE_SECONDS` 定义后从未使用 | 环境变量声明表驱动；模型客户端拆出 `_post_once` / `_response_content` / `_backoff_delay`；`PROJECT_ROOT` 单一来源；移除死配置 |
+
+同口径离线基准（200 批 checkpoint 写入、0.6 秒 TPM 窗口、20 行输入）：`settle()` 阻塞 **0.550s → 0.000s**，checkpoint 写入 **0.196s → 0.007s**（`COMMIT` 400 → 200 次），输入完整解析 **2 遍 → 1 遍**。
+
+---
+
+## 13. 三条硬性保证与边界
+
+详细审视过程、修复前反例与量化数据见交付的 `整体逻辑审视报告.md`。
+
+| 保证 | 实现 | 边界 |
+| --- | --- | --- |
+| 长久运行 | 调度主循环 `try/except` 自愈 + 退避；容器 `--restart unless-stopped`；所有连接 / 临时目录均成对释放 | 同步 SFTP 线程无法强杀，靠中止信号 + 5 秒收尾；宿主机重启 / OOM 不在程序保证范围 |
+| 每日必有回传文件 | 阶段一异常降级为 0 行；`_ensure_detail_csv` 补 0 字节 WA0233；`_ensure_summary_txt` 补同构占位 WA0235；回传拿不到文件抛异常而非静默返回 0 | 兜底表达「当日无有效明细」，不是伪造结果；占位不入库；SFTP 整体不可达时本地产物仍在、远端收不到，`metrics` 如实记失败 |
+| 磁盘不无限增长 | 保留期按契约日期 + mtime 清理过期 `.part` / `.tmp` / `-wal` / `-shm`（含远端 `.tmp`）；输入缓存完成即释放；容器日志轮转、归档日志裁剪 | 依赖每轮收束后执行清理；`ABtext` 用 DELETE 不 VACUUM，高水位不回收但 30 天滚动有界 |
+
+几个可观测字段：`metrics` 里的 `fallback_outputs`、`stage1_error`、`stage2_error`、`detail_uploaded`、`summary_uploaded`。建议对 `fallback_outputs=True` 或任一回传为 `False` 配告警——降级现在看得见，但不会自动修复模型或输入。
+

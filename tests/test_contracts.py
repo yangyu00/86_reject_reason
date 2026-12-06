@@ -7,6 +7,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from reject_reason.api.parsing import stats_str2dict
 from reject_reason.infra.sftp_client import select_daily_input
 from reject_reason.models import INPUT_COLUMNS, AnalysisResult
 from reject_reason.prompts import LABELS, align_label
@@ -90,21 +91,40 @@ class Wa0235SampleTest(unittest.TestCase):
         self.assertRegex(SUMMARY_SAMPLE.name, r"^WA0235\d{14}\.txt$")
 
     def test_prefix_fixed_width_descending_and_sum(self):
+        """分布块契约以当前样例为 golden。
+
+        基准宽度取自样例首行（101 = 标签区 60 + 1 空格 + 百分比区 40）。
+        样例由维护方手动维护，个别行的**行尾填充空格**可能被编辑器裁剪
+        （本样例第 12 行宽 83），因此宽度契约是「不超过基准、左侧结构完整」，
+        而不是强求每行都恰好 101；标签 / 分隔 / 行尾百分比的解析口径不变。
+        """
         prefix = "20261122\tFTTR\t"
         self.assertTrue(self.lines[0].startswith(prefix))
         first = self.lines[0].removeprefix(prefix)
-        self.assertEqual(len(first), 101)
+        base_width = len(first)
+        self.assertEqual(base_width, 101)
         self.assertEqual(first[:60].rstrip(), "表示新换机")
         self.assertEqual(first[61:].strip(), "53.92%")
         rows = [first] + self.lines[1 : self.sep - 2]
         percents = []
         for row in rows:
-            self.assertEqual(len(row), 101)
+            self.assertGreater(len(row), 61, "至少要有 60 字符标签区 + 分隔 + 百分比")
+            self.assertLessEqual(len(row), base_width, "不得超过样例基准宽度")
             self.assertIn(row[:60].rstrip(), LABELS)
             self.assertRegex(row[61:].strip(), r"^\d+\.\d{2}%$")
             percents.append(float(row[61:].strip().removesuffix("%")))
         self.assertEqual(percents, sorted(percents, reverse=True))
         self.assertAlmostEqual(sum(percents), 100.0, places=1)
+
+    def test_sample_distribution_parses_back_to_percentages(self):
+        """以当前样例为 golden：读侧能从真实分布块（含被裁剪行尾的行）还原占比。"""
+        prefix = "20261122\tFTTR\t"
+        distribution_lines = (
+            [self.lines[0].removeprefix(prefix)] + self.lines[1 : self.sep - 2]
+        )
+        parsed = stats_str2dict("\n".join(distribution_lines))
+        self.assertIn("表示手机/宽带老人在用", parsed)  # 83 字符的那一行
+        self.assertAlmostEqual(sum(parsed.values()), 100.0, places=1)
 
     def test_separator_suggestion_and_no_trailing_newline(self):
         self.assertEqual(self.lines[self.sep - 2], "")

@@ -4,6 +4,8 @@
 - 阶段一按「缓冲时间」倒推绝对截止：下一个每日触发点 - 缓冲时间，
   余量留给阶段二与抢占收尾；另留秒级覆盖项便于演练与测试；
 - 单次请求的输入长度同时受模型上下文窗口与服务端输入硬上限约束；
+- 环境变量用声明表统一读取，默认值只写一次，避免 ``Settings()`` 与
+  ``Settings.from_env()`` 两边各写一份随时间漂移；
 - 所有凭据只从 ``RR_*`` 环境变量读取，源码不保留明文。
 """
 
@@ -64,8 +66,7 @@ class ModelSettings:
 
     # 上下文动态分块
     # context_window：模型标称总上下文（输入 + 输出）
-    # max_input_tokens：模型服务端对「单次请求输入 prompt」的硬上限，
-    #   动态装桶取 min(两者) 作为封顶，避免按 32768 估算却被 16384 截断 / 拒绝。
+    # max_input_tokens：模型服务端对「单次请求输入 prompt」的硬上限
     context_window: int = 32768
     max_input_tokens: int = 16384
     max_output_tokens: int = 2048
@@ -86,12 +87,10 @@ class Settings:
 
     # 缓冲时间：阶段一必须在「下一个每日触发点 - 本值」之前结束单条处理，
     # 例如 RR_UPDATE_HOUR=18、缓冲 4 小时 → 阶段一 14:00 截止，14:00~18:00 留给阶段二。
-    # 调度模式用绝对截止时刻；--once / 无调度上下文时退化为 (24 - 缓冲) 小时的固定上限。
     stage1_buffer_hours: float = 4.0
     stage1_deadline_seconds: float = 0.0        # >0 时覆盖绝对值（演练/测试用，从启动算）
     stage1_retry_rounds: int = 2                # 有限补跑，不再无限拖到时限
     stage1_retry_interval_seconds: float = 15.0
-    stage2_deadline_seconds: float = 0.0        # 0 = 阶段二不限时（仍会降级兜底）
 
     # 分块与并发
     dialogue_chunk_size: int = 0
@@ -141,11 +140,7 @@ class Settings:
         return self.sqlite_db_path or self.local_output_dir / "results.db"
 
     def stage1_limit_seconds(self) -> float:
-        """无调度上下文（--once / 离线测试）时的固定上限。
-
-        调度模式不看这个值：DailyScheduler 会算出「下一个触发点 - 缓冲时间」
-        这一绝对时刻，直接传给 DialogueAnalyzer 换算成剩余秒数。
-        """
+        """无调度上下文（--once / 离线测试）时的固定上限。"""
         if self.stage1_deadline_seconds > 0:
             return self.stage1_deadline_seconds
         return max(0.0, SCHEDULE_PERIOD_HOURS - self.stage1_buffer_hours) * 3600.0
@@ -192,107 +187,32 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
         e = env if env is not None else os.environ
+        values = {spec.attr: _read_env(e, spec) for spec in _SETTINGS_FIELDS}
+        model_values = {spec.attr: _read_env(e, spec) for spec in _MODEL_FIELDS}
+        sftp_values = {spec.attr: _read_env(e, spec) for spec in _SFTP_FIELDS}
 
-        def text(key: str, default: str = "") -> str:
-            return e.get(key, default)
-
-        def integer(key: str, default: int) -> int:
-            raw = e.get(key)
-            return int(raw) if raw not in (None, "") else default
-
-        def decimal(key: str, default: float) -> float:
-            raw = e.get(key)
-            return float(raw) if raw not in (None, "") else default
-
-        def boolean(key: str, default: bool) -> bool:
-            raw = e.get(key)
-            if raw in (None, ""):
-                return default
-            return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-        raw_types = text("RR_BUSINESS_TYPES")
-        allowed = (
+        raw_types = e.get("RR_BUSINESS_TYPES", "")
+        values["allowed_business_types"] = (
             frozenset(part.strip() for part in raw_types.split(",") if part.strip())
             if raw_types
             else DEFAULT_BUSINESS_TYPES
         )
-        raw_input_dir = text("RR_LOCAL_INPUT_DIR")
-        input_dir = Path(raw_input_dir) if raw_input_dir else PROJECT_ROOT / "inbox"
-        raw_sqlite_db = text("RR_SQLITE_DB_PATH")
+        raw_input_dir = e.get("RR_LOCAL_INPUT_DIR", "")
+        values["local_input_dir"] = (
+            Path(raw_input_dir) if raw_input_dir else PROJECT_ROOT / "inbox"
+        )
+
+        raw_sqlite_db = e.get("RR_SQLITE_DB_PATH", "")
         if raw_sqlite_db:
             sqlite_db_path = Path(raw_sqlite_db)
             if not sqlite_db_path.is_absolute():
                 sqlite_db_path = PROJECT_ROOT / sqlite_db_path
-        else:
-            sqlite_db_path = None
+            values["sqlite_db_path"] = sqlite_db_path
 
-        # 缓冲时间优先读新键；只配了旧的 RR_STAGE1_DEADLINE_HOURS 时按
-        # 「24h 调度周期 - 旧截止小时」换算（20 → 4）。
-        buffer_raw = e.get("RR_STAGE1_BUFFER_HOURS")
-        legacy_raw = e.get("RR_STAGE1_DEADLINE_HOURS")
-        if buffer_raw not in (None, ""):
-            stage1_buffer_hours = float(buffer_raw)
-        elif legacy_raw not in (None, ""):
-            stage1_buffer_hours = max(0.0, SCHEDULE_PERIOD_HOURS - float(legacy_raw))
-            logger.info(
-                "RR_STAGE1_DEADLINE_HOURS 已废弃，按 24h - %s 换算为缓冲 %.2f 小时；"
-                "建议改用 RR_STAGE1_BUFFER_HOURS",
-                legacy_raw, stage1_buffer_hours,
-            )
-        else:
-            stage1_buffer_hours = 4.0
-
-        return cls(
-            update_hour=integer("RR_UPDATE_HOUR", 19),
-            retry_interval_seconds=decimal("RR_RETRY_INTERVAL_SECONDS", 600.0),
-            stage1_buffer_hours=stage1_buffer_hours,
-            stage1_deadline_seconds=decimal("RR_STAGE1_DEADLINE_SECONDS", 0.0),
-            stage1_retry_rounds=integer("RR_STAGE1_RETRY_ROUNDS", 2),
-            stage1_retry_interval_seconds=decimal("RR_STAGE1_RETRY_INTERVAL_SECONDS", 15.0),
-            stage2_deadline_seconds=decimal("RR_STAGE2_DEADLINE_SECONDS", 0.0),
-            dialogue_chunk_size=integer("RR_DIALOGUE_CHUNK_SIZE", 0),
-            summary_chunk_size=integer("RR_SUMMARY_CHUNK_SIZE", 0),
-            induction_batch_size=integer("RR_INDUCTION_BATCH_SIZE", 0),
-            max_items_per_chunk=integer("RR_MAX_ITEMS_PER_CHUNK", 0),
-            dynamic_chunking=boolean("RR_DYNAMIC_CHUNKING", True),
-            max_concurrency=integer("RR_MAX_CONCURRENCY", 8),
-            allowed_business_types=allowed,
-            retention_days=integer("RR_RETENTION_DAYS", 30),
-            retention_dry_run=boolean("RR_RETENTION_DRY_RUN", False),
-            remote_retention_enabled=boolean("RR_REMOTE_RETENTION_ENABLED", True),
-            local_input_dir=input_dir,
-            remote_input_dir=text("RR_REMOTE_INPUT_DIR", "/ftpdata2/data_reverse/wangsi/app_file"),
-            remote_output_dir=text("RR_REMOTE_OUTPUT_DIR", "/bassgpfs2/data_reverse/wangsi"),
-            sftp=SftpSettings(
-                host=text("RR_SFTP_HOST"),
-                port=integer("RR_SFTP_PORT", 22),
-                username=text("RR_SFTP_USER"),
-                password=text("RR_SFTP_PASSWORD"),
-            ),
-            sqlite_db_path=sqlite_db_path,
-            model=ModelSettings(
-                name=text("RR_MODEL_NAME"),
-                base_url=text("RR_MODEL_BASE_URL"),
-                api_key=text("RR_MODEL_KEY"),
-                timeout_seconds=decimal("RR_MODEL_TIMEOUT_SECONDS", 120.0),
-                verify_ssl=boolean("RR_MODEL_VERIFY_SSL", False),
-                tpm_limit=integer("RR_MODEL_TPM_LIMIT", 100_000),
-                tpm_window_seconds=decimal("RR_MODEL_TPM_WINDOW_SECONDS", 60.0),
-                tpm_safety_ratio=decimal("RR_MODEL_TPM_SAFETY_RATIO", 0.9),
-                tokens_per_char=decimal("RR_MODEL_TOKENS_PER_CHAR", 1.0),
-                reserve_output_tokens=integer("RR_MODEL_RESERVE_OUTPUT_TOKENS", 1024),
-                max_429_retries=integer("RR_MODEL_MAX_429_RETRIES", 3),
-                retry_429_base_seconds=decimal("RR_MODEL_RETRY_429_BASE_SECONDS", 2.0),
-                context_window=integer("RR_MODEL_CONTEXT_WINDOW", 32768),
-                max_input_tokens=integer("RR_MODEL_MAX_INPUT_TOKENS", 16384),
-                max_output_tokens=integer("RR_MODEL_MAX_OUTPUT_TOKENS", 2048),
-                budget_safety_ratio=decimal("RR_MODEL_BUDGET_SAFETY_RATIO", 0.9),
-                max_retries=integer("RR_MODEL_MAX_RETRIES", 3),
-                retry_base_seconds=decimal("RR_MODEL_RETRY_BASE_SECONDS", 1.0),
-                retry_max_seconds=decimal("RR_MODEL_RETRY_MAX_SECONDS", 30.0),
-                retry_jitter_seconds=decimal("RR_MODEL_RETRY_JITTER_SECONDS", 0.3),
-            ),
-        )
+        values["stage1_buffer_hours"] = _resolve_buffer_hours(e)
+        values["sftp"] = SftpSettings(**sftp_values)
+        values["model"] = ModelSettings(**model_values)
+        return cls(**values)
 
     def validate(self, strict: bool = True, require_sftp: bool = True) -> None:
         """strict=False 用于 --cleanup-only；require_sftp=False 用于 --serve（纯查询只读）。"""
@@ -317,8 +237,8 @@ class Settings:
             raise ConfigurationError(
                 f"RR_STAGE1_BUFFER_HOURS 必须在 [0, {SCHEDULE_PERIOD_HOURS:g}) 之间"
             )
-        if self.stage1_deadline_seconds < 0 or self.stage2_deadline_seconds < 0:
-            raise ConfigurationError("阶段截止秒数不能为负")
+        if self.stage1_deadline_seconds < 0:
+            raise ConfigurationError("阶段一截止秒数不能为负")
         if self.stage1_retry_rounds < 0:
             raise ConfigurationError("RR_STAGE1_RETRY_ROUNDS 不能为负")
         if self.stage1_retry_interval_seconds <= 0:
@@ -350,3 +270,96 @@ class Settings:
             raise ConfigurationError("模型重试次数不能为负")
         if self.retention_days < 1:
             raise ConfigurationError("RR_RETENTION_DAYS 必须大于等于 1")
+
+
+# ---- 环境变量声明表：一行一个键，类型与默认值集中在这里 ----
+@dataclass(frozen=True)
+class _EnvField:
+    attr: str
+    key: str
+    default: object
+    kind: str = "str"        # str | int | float | bool
+
+
+_SETTINGS_FIELDS = (
+    _EnvField("update_hour", "RR_UPDATE_HOUR", 19, "int"),
+    _EnvField("retry_interval_seconds", "RR_RETRY_INTERVAL_SECONDS", 600.0, "float"),
+    _EnvField("stage1_deadline_seconds", "RR_STAGE1_DEADLINE_SECONDS", 0.0, "float"),
+    _EnvField("stage1_retry_rounds", "RR_STAGE1_RETRY_ROUNDS", 2, "int"),
+    _EnvField("stage1_retry_interval_seconds", "RR_STAGE1_RETRY_INTERVAL_SECONDS", 15.0, "float"),
+    _EnvField("dialogue_chunk_size", "RR_DIALOGUE_CHUNK_SIZE", 0, "int"),
+    _EnvField("summary_chunk_size", "RR_SUMMARY_CHUNK_SIZE", 0, "int"),
+    _EnvField("induction_batch_size", "RR_INDUCTION_BATCH_SIZE", 0, "int"),
+    _EnvField("max_items_per_chunk", "RR_MAX_ITEMS_PER_CHUNK", 0, "int"),
+    _EnvField("dynamic_chunking", "RR_DYNAMIC_CHUNKING", True, "bool"),
+    _EnvField("max_concurrency", "RR_MAX_CONCURRENCY", 8, "int"),
+    _EnvField("retention_days", "RR_RETENTION_DAYS", 30, "int"),
+    _EnvField("retention_dry_run", "RR_RETENTION_DRY_RUN", False, "bool"),
+    _EnvField("remote_retention_enabled", "RR_REMOTE_RETENTION_ENABLED", True, "bool"),
+    _EnvField("remote_input_dir", "RR_REMOTE_INPUT_DIR", "/ftpdata2/data_reverse/wangsi/app_file"),
+    _EnvField("remote_output_dir", "RR_REMOTE_OUTPUT_DIR", "/bassgpfs2/data_reverse/wangsi"),
+)
+
+_MODEL_FIELDS = (
+    _EnvField("name", "RR_MODEL_NAME", ""),
+    _EnvField("base_url", "RR_MODEL_BASE_URL", ""),
+    _EnvField("api_key", "RR_MODEL_KEY", ""),
+    _EnvField("timeout_seconds", "RR_MODEL_TIMEOUT_SECONDS", 120.0, "float"),
+    _EnvField("verify_ssl", "RR_MODEL_VERIFY_SSL", False, "bool"),
+    _EnvField("tpm_limit", "RR_MODEL_TPM_LIMIT", 100_000, "int"),
+    _EnvField("tpm_window_seconds", "RR_MODEL_TPM_WINDOW_SECONDS", 60.0, "float"),
+    _EnvField("tpm_safety_ratio", "RR_MODEL_TPM_SAFETY_RATIO", 0.9, "float"),
+    _EnvField("tokens_per_char", "RR_MODEL_TOKENS_PER_CHAR", 1.0, "float"),
+    _EnvField("reserve_output_tokens", "RR_MODEL_RESERVE_OUTPUT_TOKENS", 1024, "int"),
+    _EnvField("max_429_retries", "RR_MODEL_MAX_429_RETRIES", 3, "int"),
+    _EnvField("retry_429_base_seconds", "RR_MODEL_RETRY_429_BASE_SECONDS", 2.0, "float"),
+    _EnvField("context_window", "RR_MODEL_CONTEXT_WINDOW", 32768, "int"),
+    _EnvField("max_input_tokens", "RR_MODEL_MAX_INPUT_TOKENS", 16384, "int"),
+    _EnvField("max_output_tokens", "RR_MODEL_MAX_OUTPUT_TOKENS", 2048, "int"),
+    _EnvField("budget_safety_ratio", "RR_MODEL_BUDGET_SAFETY_RATIO", 0.9, "float"),
+    _EnvField("max_retries", "RR_MODEL_MAX_RETRIES", 3, "int"),
+    _EnvField("retry_base_seconds", "RR_MODEL_RETRY_BASE_SECONDS", 1.0, "float"),
+    _EnvField("retry_max_seconds", "RR_MODEL_RETRY_MAX_SECONDS", 30.0, "float"),
+    _EnvField("retry_jitter_seconds", "RR_MODEL_RETRY_JITTER_SECONDS", 0.3, "float"),
+)
+
+_SFTP_FIELDS = (
+    _EnvField("host", "RR_SFTP_HOST", ""),
+    _EnvField("port", "RR_SFTP_PORT", 22, "int"),
+    _EnvField("username", "RR_SFTP_USER", ""),
+    _EnvField("password", "RR_SFTP_PASSWORD", ""),
+)
+
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _read_env(env: Mapping[str, str], spec: _EnvField) -> object:
+    raw = env.get(spec.key)
+    if raw is None or raw == "":
+        return spec.default
+    if spec.kind == "str":
+        return raw
+    if spec.kind == "int":
+        return int(raw)
+    if spec.kind == "float":
+        return float(raw)
+    if spec.kind == "bool":
+        return raw.strip().lower() in _TRUE_VALUES
+    raise ConfigurationError(f"未知的环境变量类型: {spec.kind}")
+
+
+def _resolve_buffer_hours(env: Mapping[str, str]) -> float:
+    """缓冲时间优先读新键；只配了旧键时按「24h 调度周期 - 旧截止小时」换算。"""
+    buffer_raw = env.get("RR_STAGE1_BUFFER_HOURS")
+    legacy_raw = env.get("RR_STAGE1_DEADLINE_HOURS")
+    if buffer_raw not in (None, ""):
+        return float(buffer_raw)
+    if legacy_raw not in (None, ""):
+        hours = max(0.0, SCHEDULE_PERIOD_HOURS - float(legacy_raw))
+        logger.info(
+            "RR_STAGE1_DEADLINE_HOURS 已废弃，按 24h - %s 换算为缓冲 %.2f 小时；"
+            "建议改用 RR_STAGE1_BUFFER_HOURS",
+            legacy_raw, hours,
+        )
+        return hours
+    return 4.0

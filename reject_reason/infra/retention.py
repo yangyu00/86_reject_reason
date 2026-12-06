@@ -24,16 +24,39 @@ _INPUT_RE = re.compile(r"^F09174(\d{8})\d{6}\.csv$")
 _OUTPUT_RE = re.compile(r"^(?:WA0233|WA0235)(\d{8})\d{6}\.(?:csv|txt)$")
 _STATE_RE = re.compile(r"^stage1_(\d{8})\.db$")
 
+# 中断 / 崩溃留下的伴生文件。它们不带日期，但主文件名带；去掉后缀后
+# 仍按契约解析日期，过期即清理，否则每天残留一个（可能等于整份输入大小）。
+_TRANSIENT_SUFFIXES = (".part", ".tmp", "-wal", "-shm")
+
 
 def file_date(name: str, kind: str) -> date | None:
+    candidate = name
+    for suffix in _TRANSIENT_SUFFIXES:
+        if candidate.endswith(suffix):
+            candidate = candidate[: -len(suffix)]
+            break
     pattern = {"input": _INPUT_RE, "output": _OUTPUT_RE, "state": _STATE_RE}[kind]
-    match = pattern.match(name)
+    match = pattern.match(candidate)
     if not match:
         return None
     try:
         return datetime.strptime(match.group(1), "%Y%m%d").date()
     except ValueError:
         return None
+
+
+def _stale_sidecar(path, cutoff: date) -> bool:
+    """无法从名字解析日期的 WAL / SHM 伴生文件，按 mtime 判断是否过期。
+
+    仅匹配本项目的 ``*-wal`` / ``*-shm``（如 results.db-wal），
+    不触碰其它后缀的未知文件。
+    """
+    if not path.name.endswith(("-wal", "-shm")):
+        return False
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime).date() < cutoff
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -59,10 +82,14 @@ class RetentionPolicy:
             if not directory.exists():
                 continue
             for path in sorted(directory.iterdir()):
-                if not path.is_file() or path.name.endswith((".tmp", ".part")):
+                if not path.is_file():
                     continue
                 stamp = file_date(path.name, kind)
-                if stamp is None or stamp >= cutoff:
+                # 当天的 .part / .tmp 可能正在写，绝不能删；只清过期的。
+                if stamp is None:
+                    if not _stale_sidecar(path, cutoff):
+                        continue
+                elif stamp >= cutoff:
                     continue
                 stats[key] += 1
                 if dry_run:
@@ -70,7 +97,7 @@ class RetentionPolicy:
                     continue
                 try:
                     path.unlink()
-                    logger.info("保留期清理: 删除 %s", path)
+                    logger.info("保留期清理: 删除 %s（含中断残留）", path)
                 except OSError as exc:
                     logger.warning("保留期清理: 删除 %s 失败: %s", path, exc)
 

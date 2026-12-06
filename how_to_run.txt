@@ -1,185 +1,132 @@
 86_reject_reason 容器运行说明
 ================================
 
-0. 这次交付了什么
-------------------
-  Dockerfile              标准构建文件（基于 python:3.12-slim）
-  run.sh                  一键启动脚本
-  how_to_run.txt          本说明
-  86_reject_reason_runtime.tar
-                          可直接 docker load 的镜像包（与 Dockerfile 安装同一份依赖，
-                          只是把等价运行时预置成单层 rootfs，见第 7 节）
+0. 文档口径
+------------
+  本文件只讲「怎么把容器跑起来」。架构、数据契约、配置项、降级与测试口径
+  一律以 README.md 为唯一事实源；两者冲突时以 README.md + run.sh 实际行为为准。
 
-  镜像里【没有】项目源码。运行时由 run.sh 把整个项目目录挂载到容器 /app，
-  源码、.env、inbox/、output/、results.db 全部留在宿主机项目目录，容器删掉数据不丢。
+  仓库提供 Dockerfile（基于 python:3.12-slim），运行时镜像不含项目源码：
+  run.sh 把整个项目目录挂载到容器 /app，源码、.env、inbox/、output/、
+  results.db 都在宿主机，容器删掉数据不丢。
+
+  如需可分发的镜像包，由部署方自行 `docker save` 导出；仓库本身不附带
+  可直接 docker load 的 tar 包，README 第 6 节与本节一致。
 
 
 1. 前置条件
 ------------
-  - 已安装 Docker，且当前终端用户能执行 docker（或在 docker 组里）
-  - 当前终端用户 uid/gid 为 1000/1000（生成镜像时的值）；run.sh 会自动按
-    当前终端的 $(id -u):$(id -g) 覆盖，换用户也能直接用
-  - x86_64 Linux、glibc >= 2.35（Ubuntu 22.04+ / Debian 12+ 等）
-    附带的 tar 包自带 glibc 运行时；Alpine（musl）不适用，请用第 6 节重建
+  - 已安装 Docker，当前终端用户能执行 docker
+  - Linux / glibc（镜像基于 python:3.12-slim，Alpine musl 不适用）
+  - 镜像已存在：先按第 5 节 build，或由部署方导入镜像包
+  - aiohttp / paramiko 已装进镜像；[web] 与 httpx 供查询 API 和测试使用
 
 
-2. 加载镜像（只需一次）
-------------------------
-  docker load -i 86_reject_reason_runtime.tar
-  docker images | grep 86_reject_reason
-  # 应看到 86_reject_reason  runtime
-
-  如需换标签：docker tag 86_reject_reason:runtime myrepo/rr:latest
-
-
-3. 准备配置
+2. 准备配置
 ------------
   cp .env.example .env
 
-  启动查询 API（serve）最少只需 3 项：
-    RR_MODEL_NAME=
-    RR_MODEL_BASE_URL=http://模型地址/v1/chat/completions
-    RR_MODEL_KEY=
+  查询 API（serve）最少只需 3 项：
+    RR_MODEL_NAME / RR_MODEL_BASE_URL / RR_MODEL_KEY
+  跑分析 / 每日调度 / 清理还需：
+    RR_SFTP_HOST / RR_SFTP_USER / RR_SFTP_PASSWORD（端口默认 22）
 
-  跑一次分析 / 每日调度 / 清理，还需要 SFTP 6 项中的：
-    RR_SFTP_HOST / RR_SFTP_USER / RR_SFTP_PASSWORD
-  （RR_SFTP_PORT 默认 22）
-
-  .env 放在项目根目录即可：容器挂载整个项目后，程序会自动从 /app/.env 读取。
-  也可以不建 .env，改用 -e 传环境变量（见第 5 节）。
+  .env 放项目根目录即可；也可以不建 .env，改用 -e 传环境变量。
+  .env 只在进程启动时读一次，改完必须重启容器（见第 4 节）。
 
 
-4. 用 run.sh 启动（推荐）
+3. 用 run.sh 启动（推荐）
 --------------------------
-  chmod +x run.sh              # 若压缩包未保留执行权限
+  chmod +x run.sh
 
-  ./run.sh                     # 默认 = all，默认后台（DETACH=1）：server + 常驻每日调度，端口 20087，不占终端
-  ./run.sh all                 # 同上
-  ./run.sh serve               # 只启动查询 API（server），后台
-  ./run.sh schedule            # 只启动常驻每日调度（按 RR_UPDATE_HOUR:00 触发），后台
+  ./run.sh                       # 默认 all，后台：server(20087) + 常驻每日调度
+  ./run.sh all                   # 同上
+  ./run.sh serve                 # 只启动查询 API，后台
+  ./run.sh schedule              # 只启动常驻每日调度，后台
+  ./run.sh once 20261201000000   # 立即跑一次（自动前台）
+  ./run.sh cleanup               # 只做保留期清理（自动前台）
+  ./run.sh test                  # 跑离线回归测试（自动前台）
+  ./run.sh shell                 # 进容器 /bin/sh（自动前台）
+  ./run.sh logs                  # 跟踪容器日志，不停止容器
+  ./run.sh stop                  # 归档日志后停止并删除容器
+  ./run.sh help                  # 显示完整用法
 
-  RR_SERVER_PORT=8080 ./run.sh  # 换端口（也可用 PORT=8080，或写进 .env），仍后台
-  DETACH=0 ./run.sh all         # 临时回前台：占用终端、实时刷日志，Ctrl+C 联动停两个子进程
-  DETACH=0 ./run.sh serve       # 只起 server 并前台看日志
+  DETACH=0 ./run.sh all          # 前台运行，实时日志，Ctrl+C 联动停子进程
+  RR_SERVER_PORT=8080 ./run.sh   # 换端口（也可写进 .env），映射与监听一致
+  STARTUP_CHECK_SECONDS=0 ./run.sh   # 关闭启动后的秒退自检
+  RESTART_POLICY=no ./run.sh     # 关闭长驻容器的自动拉起（默认 unless-stopped）
+  DOCKER_LOG_LIMIT=0 ./run.sh    # daemon 非 json-file 驱动时关闭 --log-opt
+  DOCKER_LOG_MAX_SIZE=20m DOCKER_LOG_MAX_FILE=5 ./run.sh  # 调整容器日志轮转
+  RUN_LOG_MAX_BYTES=5242880 ./run.sh  # 归档日志上限改为 5 MiB
 
-  ./run.sh once 20261201000000 # 立即跑一次分析（自动前台，跑完退出）
-  ./run.sh cleanup             # 只做保留期清理（自动前台）
-  ./run.sh test                # 跑离线回归测试（自动前台）
-  ./run.sh shell               # 进容器 /bin/sh 调试（自动前台，保留交互 stdin）
-  ./run.sh help                # 看全部用法
+  ./run.sh help 是参数与环境变量的完整清单，增改模式请同步改 usage()。
 
-  默认后台时 run.sh 会打印容器 ID，随后立即返回，终端可继续用：
-    docker logs -f <容器ID>    # 跟踪 server 与调度两个子进程的日志
-    docker ps                  # 忘了 ID 就查（脚本只加 --rm，没设 --name）
-    docker stop <容器ID>       # 停止；父进程联动停子进程，--rm 自动清理容器
-  once / cleanup / test / shell 未显式设置 DETACH 时会自动保持前台，
-  避免看不到执行结果；shell 若被强制加 -d，会因缺少 stdin 立即退出。
 
-  端口口径：命令行环境变量 RR_SERVER_PORT / PORT > 项目 .env 中的
-  RR_SERVER_PORT > 默认 20087。run.sh 用解析出的同一个值做 -p 映射并通过
-  -e RR_SERVER_PORT 下发到容器，Python 侧按同一优先级监听，不会错配。
-  也可在 .env 里写 RR_SERVER_PORT=8080，直接 ./run.sh 即生效。
+4. 容器命名、日志与清理（与 run.sh 一致）
+------------------------------------------
+  * run.sh 固定使用 --name 86_reject_reason（可用 CONTAINER_NAME 覆盖）。
+  * 后台模式（DETACH=1，默认）**不加 --rm**：启动失败时容器与日志都保留，
+    可直接 docker logs / ./run.sh logs 排查；排查完用 ./run.sh stop 清理。
+    再次启动会自动归档上次退出容器的日志、删除旧容器后重建，不挡重启。
+  * 前台模式（DETACH=0）才加 --rm -i（有 TTY 时再加 -t），退出即自动清理。
+  * 日志归档路径默认 <项目根>/output/run.log，可用 RR_RUN_LOG 覆盖；
+    ./run.sh stop 会先把 docker logs --timestamps 追加进去再删容器。
+    run.log 超过 RUN_LOG_MAX_BYTES（默认 20 MiB）只保留最近一半，不会无限增长。
+  * 长驻模式（all / serve / schedule）+ 后台启动默认带 --restart unless-stopped：
+    进程意外退出由 Docker 拉起；启动自检会读 RestartCount，>0 时告警崩溃循环。
+    同时带 --log-opt max-size=10m --log-opt max-file=3 限制容器 json-file 日志；
+    daemon 使用其它日志驱动时设 DOCKER_LOG_LIMIT=0 并自行配置轮转。
+  * once / cleanup / test / shell 未显式设置 DETACH 时自动保持前台，
+    也不加重启策略，跑完即止。
 
-  all 模式在一个容器内起两个独立 python 进程：
+
+5. 自行构建 / 导出镜像
+------------------------
+  docker build \
+    --build-arg HOST_UID="$(id -u)" \
+    --build-arg HOST_GID="$(id -g)" \
+    --build-arg HOST_USER="$(id -un)" \
+    -t 86_reject_reason:runtime .
+
+  docker save -o 86_reject_reason_runtime.tar 86_reject_reason:runtime
+  # 换机器后：docker load -i 86_reject_reason_runtime.tar
+
+  镜像内：装 requirements-web.txt（含 aiohttp / paramiko / fastapi /
+  pydantic / uvicorn，另加 httpx）、tzdata、创建与宿主机同 uid/gid 的非 root
+  账号、切到该账号、WORKDIR /app、EXPOSE 20087、TZ=Asia/Shanghai。
+  run.sh 又用 --user $(id -u):$(id -g) 显式覆盖，避免 output/ 出现 root 属主。
+  调度按进程本地时间触发，容器时区必须是 Asia/Shanghai。
+
+
+6. 端口口径
+------------
+  命令行 RR_SERVER_PORT / PORT > 项目 .env 中的 RR_SERVER_PORT > 默认 20087。
+  run.sh 用解析出的同一个值做 -p 映射并通过 -e RR_SERVER_PORT 下发；
+  Python 侧（resolve_server_port）按同一优先级监听，映射与监听不会错配。
+
+
+7. all 模式的进程结构
+----------------------
+  一个容器内两个独立 python 进程：
     server    python3 -m reject_reason --serve --host 0.0.0.0 --port <PORT>
     调度      python3 -m reject_reason
-  父进程负责看护：任一子进程退出或收到 SIGINT/SIGTERM，会联动停止另一个，
-  不会留下孤儿常驻进程；两个进程共享挂载卷里的 output/results.db（WAL）。
+  父进程只做看护：任一子进程退出或收到 SIGINT/SIGTERM，联动停止其余子进程，
+  不留孤儿常驻进程。两个进程共享挂载卷里的 output/results.db（WAL）。
+  server 子进程只校验 3 项 RR_MODEL_*；调度子进程仍需完整凭据，缺了会以
+  退出码 2 退出并联动停止 server —— 只想跑查询 API 请用 ./run.sh serve。
 
-  启动后：
+  启动后自检：
     curl http://localhost:20087/api/health
     curl -N -X POST http://localhost:20087/api/rejectReasonEchoAll \
       -H 'Content-Type: application/json' \
       -d '{"user_query":"帮我查下昨天的营销复盘分析报告"}'
 
 
-5. run.sh 实际做了什么
------------------------
-  等价于（默认 all、默认后台 DETACH=1，端口取 20087 时；注意 -d）：
-
-    docker run --rm -d \
-      --user "$(id -u):$(id -g)" \
-      -v "$(pwd):/app" \
-      -w /app \
-      -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 -e TZ=Asia/Shanghai \
-      -e RR_SERVER_PORT=20087 \
-      -p 20087:20087 \
-      86_reject_reason:runtime \
-      python3 -m reject_reason --all --host 0.0.0.0
-
-  -v 挂载的是【整个项目目录】，不是单个文件，也不是镜像内的副本。
-  --user 动态取当前终端的 uid/gid，镜像内默认用户同样是 1000:1000(box)，
-  因此容器里创建的文件属主和宿主机一致，output/ 与 results.db 不会出现
-  root 属主导致下次写不了的问题。
-  想临时改用别的镜像：IMAGE=myrepo/rr:latest ./run.sh serve
-  想覆盖配置：直接改项目根目录的 .env（挂载后即生效，重启容器即可）；
-  也可用 docker run -e 手工起容器，或给 run.sh 的 DOCKER_ARGS 追加 -e。
-
-
-6. 用 Dockerfile 自行重建（可选）
-----------------------------------
-  在项目根目录执行：
-
-    docker build \
-      --build-arg HOST_UID="$(id -u)" \
-      --build-arg HOST_GID="$(id -g)" \
-      --build-arg HOST_USER="$(id -un)" \
-      -t 86_reject_reason:runtime .
-
-  # 导出成可分发的 docker load 包
-  docker save -o 86_reject_reason_runtime.tar 86_reject_reason:runtime
-
-  Dockerfile 会：装 requirements-web.txt（aiohttp / paramiko / fastapi /
-  pydantic / uvicorn，另加 httpx 供测试）、装 tzdata、创建与当前用户同
-  uid/gid 的非 root 账号 box、USER 切到该账号、WORKDIR /app、EXPOSE 20087，
-  默认 CMD 为 python3 -m reject_reason --all --host 0.0.0.0（端口由 env 决定，
-  默认 20087，与 EXPOSE 一致）。
-
-
-7. 关于附带 tar 包的两点说明
-------------------------------
-  a) 生成环境没有 Docker daemon，无法直接 build/save。这个 tar 是按 docker save
-     规范（manifest.json + image config + 单层 layer.tar + repositories）离线
-     构造的合法镜像包，docker load 后与 Dockerfile 构建产物行为一致：同一份
-     依赖清单、同一个非 root 用户、同一个 /app 工作目录、同一个默认 CMD。
-     区别仅在于基础层换成了预置的精简 CPython 3.12 + glibc 2.35 运行时。
-     如果你要求严格由 Dockerfile 构建，按第 6 节重建即可，run.sh 无需改动。
-
-  b) 时区固定 Asia/Shanghai（调度 RR_UPDATE_HOUR:00 依赖本地时间），容器内 /etc/localtime
-     与 TZ 均已设置；.env 与全部数据都在挂载卷里，镜像本身不含任何凭据。
-
-
 8. 常见问题
 ------------
-  Q: 端口被占用？
-     RR_SERVER_PORT=8081 ./run.sh
-     或在 .env 里改 RR_SERVER_PORT=8081 后 ./run.sh
-
-  Q: ./run.sh 默认到底起了几个进程？
-     两个：查询 API（server）与常驻每日调度，各自独立 python 进程，由 --all
-     父进程看护。只想要一个时用 ./run.sh serve 或 ./run.sh schedule。
-
-  Q: 只想跑查询 API，不想填 SFTP 密码？
-     可以：server 子进程只校验 3 项 RR_MODEL_*。但 all 模式下的调度子进程
-     仍需完整凭据，缺了会以退出码 2 退出并联动停止 server；这种场景请用
-     ./run.sh serve（或在 .env 补齐 SFTP 凭据再用 ./run.sh）。
-
-  Q: 容器里写 output/ 报 Permission denied？
-     确认宿主机项目目录属主是 $(id -u):$(id -g)；run.sh 已按当前终端 uid/gid
-     启动容器。若用 NFS/特殊挂载，可显式 chmod 项目目录。
-
-  Q: .env 改了要重启容器吗？
-     要。.env 只在进程启动时读一次，./run.sh 用的是 --rm，重新执行即可。
-
-  Q: ./run.sh 为什么不再占着终端了？想看实时日志怎么办？
-     现在默认 DETACH=1（docker run -d），执行后立即返回并打印容器 ID。
-     看实时日志：docker logs -f <容器ID>；或 DETACH=0 ./run.sh all 临时回前台。
-     停止：docker stop <容器ID>，父进程会联动停 server 与调度，--rm 自动清理。
-
-  Q: 一次性命令会不会也被后台化？
-     不会。once / cleanup / test / shell 在未显式设置 DETACH 时自动保持前台，
-     否则看不到执行结果；shell 还必须有交互 stdin，加 -d 会直接退出。
-     显式 DETACH=1 ./run.sh once 20261201000000 可强制后台。
-
-  Q: 怎么确认容器确实不是 root？
-     ./run.sh shell 然后执行 id，应输出 uid=1000(box) gid=1000(box)。
+  Q: 端口被占用？      RR_SERVER_PORT=8081 ./run.sh，或改 .env 后重启。
+  Q: 启动秒退？        ./run.sh logs，或 less output/run.log；修完 ./run.sh stop
+                        后重新 ./run.sh（旧容器日志会自动归档）。
+  Q: output/ 权限错误？ 确认宿主机项目目录属主是 $(id -u):$(id -g)；
+                        NFS / 特殊挂载需显式 chmod。
+  Q: 怎么确认非 root？ ./run.sh shell 后执行 id，应输出与宿主机一致的 uid/gid。

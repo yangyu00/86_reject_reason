@@ -3,10 +3,15 @@
 每次模型调用按以下流程限流：
 
 1. 请求前按 (system + user) 字符数 × 字符/token 比 + 输出预留估算 token；
-2. 在 60 秒滑动窗口内**原子预约**额度（并发请求排队预约，不会一起冲过去）；
-3. 额度不足时只等到「最早一批预约过期」，不固定等待；
-4. 响应带 usage 时按真实 total_tokens 结算：高估退还、低估补记；
+2. 在滑动窗口内**原子预约**额度（并发请求排队预约，不会一起冲过去）；
+3. 额度不足时，只在锁内算出「最早一批预约过期」的等待时长，**释放锁后再等待**；
+4. 响应带 usage 时按真实 total_tokens 结算：高估退还、低估补记；结算会唤醒等待者，
+   让退还出来的额度立刻可用，而不必睡满整个窗口；
 5. 服务端仍返回 429 → 退避重试 + 窗口内插入惩罚事件，后续请求自动更保守。
+
+第 3 点是吞吐关键：旧实现把 ``await sleep(wait)`` 放在 ``async with self._lock``
+内，等待期间 ``settle()`` / ``acquire()`` / ``penalize()`` 全部被串行阻塞，
+高估的额度无法及时退还。现在等待不持锁，结算可随时进锁。
 
 单进程 asyncio 内所有模型调用共享一个 TPMLimiter 实例即可。
 """
@@ -48,7 +53,7 @@ class _Entry:
 
 
 class TPMLimiter:
-    """60 秒滑动窗口的 token 额度预约器（同一事件循环内由 Lock 串行化）。"""
+    """60 秒滑动窗口的 token 额度预约器（同一事件循环内由 Lock 串行化状态）。"""
 
     def __init__(
         self,
@@ -71,9 +76,13 @@ class TPMLimiter:
         self._clock = clock
         self._sleep = sleeper
         self._lock = asyncio.Lock()
+        self._wakeup = asyncio.Event()
         self._entries: Dict[int, _Entry] = {}
         self._order: Deque[int] = deque()
         self._next_id = 0
+        # 离线回归可注入假时钟 / 假 sleeper；此时按注入的 sleeper 推进，
+        # 不走真实时间的 Event.wait()，避免假时间不推进导致空转。
+        self._injected_clock = clock is not time.monotonic or sleeper is not asyncio.sleep
 
     def _purge(self, now: float) -> None:
         cutoff = now - self.window
@@ -94,8 +103,18 @@ class TPMLimiter:
         self._order.append(entry.id)
         return entry
 
+    async def _wait_outside_lock(self, wait: float) -> None:
+        """锁外等待：要么被结算提前唤醒，要么等到窗口里最早的预约过期。"""
+        if self._injected_clock:
+            await self._sleep(wait)
+            return
+        try:
+            await asyncio.wait_for(self._wakeup.wait(), timeout=wait)
+        except asyncio.TimeoutError:
+            pass
+
     async def acquire(self, tokens: int) -> int:
-        """预约额度；不足时按需等待，返回结算凭据（预约条目 id）。"""
+        """预约额度；不足时释放锁后按需等待，返回结算凭据（预约条目 id）。"""
         want = max(1, math.ceil(tokens))
         if want > self.effective_limit:
             logger.warning(
@@ -104,8 +123,9 @@ class TPMLimiter:
                 self.effective_limit,
             )
             want = self.effective_limit
-        async with self._lock:
-            while True:
+
+        while True:
+            async with self._lock:
                 now = self._clock()
                 self._purge(now)
                 used = self._used()
@@ -116,26 +136,32 @@ class TPMLimiter:
                     raise RuntimeError("TPM 窗口状态异常：无过期条目却无法预约")
                 oldest = self._entries[self._order[0]]
                 wait = max(oldest.at + self.window - now, 0.001)
+                self._wakeup.clear()
                 logger.debug(
-                    "TPM 窗口已满 %d/%d，等待 %.2fs 让最早预约过期",
+                    "TPM 窗口已满 %d/%d，锁外等待 %.2fs（可被结算提前唤醒）",
                     used,
                     self.effective_limit,
                     wait,
                 )
-                await self._sleep(wait)
+            # 关键：睡眠发生在锁外，settle()/penalize() 不会被挡住。
+            await self._wait_outside_lock(wait)
 
     async def settle(self, ticket_id: int, actual_tokens: Optional[int]) -> None:
         """按真实用量结算；None 表示拿不到 usage，保留保守预估。"""
         if actual_tokens is None:
             return
         actual = max(0, math.ceil(actual_tokens))
+        changed = False
         async with self._lock:
             entry = self._entries.get(ticket_id)
-            if entry is None:
-                return  # 已滑出窗口，无需结算
-            if actual != entry.tokens:
-                logger.debug("TPM 结算：预估 %d → 实际 %d", entry.tokens, actual)
-            entry.tokens = actual
+            if entry is not None:
+                changed = actual != entry.tokens
+                if changed:
+                    logger.debug("TPM 结算：预估 %d → 实际 %d", entry.tokens, actual)
+                    entry.tokens = actual
+        if changed:
+            # 高估退还后立刻叫醒等待者，不必睡满窗口。
+            self._wakeup.set()
 
     async def penalize(self, tokens: int, factor: float = 1.0) -> None:
         """429 等信号：额外占用一段额度，让后续请求自动放慢。"""

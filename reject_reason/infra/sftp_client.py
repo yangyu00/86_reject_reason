@@ -146,8 +146,11 @@ class SftpGateway:
         settings = self.settings
         existing = [path for path in paths if path.is_file()]
         if not existing:
-            logger.warning("无输出文件可回传")
-            return 0
+            # 返回 0 会让上层把它当成「回传成功」，进而既不补传也不告警。
+            # 拿不到任何文件必须是一等失败，由 _safe 记成 False 并触发补传。
+            raise FileNotFoundError(
+                f"无输出文件可回传（待回传 {len(paths)} 个路径均不存在）"
+            )
         check_abort(abort)
         with self._open() as sftp:
             for path in existing:

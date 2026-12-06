@@ -83,47 +83,65 @@ class DailyScheduler:
         cycles = 0
         while max_cycles is None or cycles < max_cycles:
             cycles += 1
-            now = self.clock()
-            # 每轮都按触发时刻重新取当天日期，绝不沿用上一轮的 date_str。
-            date_str = now.strftime("%Y%m%d") + "000000"
-            trigger = next_trigger(now, self.settings.update_hour)
-            seconds = max((trigger - self.clock()).total_seconds(), 0.0)
-            # 缓冲时间：阶段一必须在 trigger - buffer 之前结束单条处理，
-            # 余量留给阶段二（汇总 / 入库 / 回传）与 18:00 抢占收尾。
-            stage1_deadline_at = self.settings.stage1_deadline_at(trigger)
-            abort = AbortSignal()
-
-            logger.info(
-                "[%s] 开启本轮，强制终止线 %s（%.0f 秒后），阶段一单条处理截止 %s（缓冲 %.2fh）",
-                date_str, trigger.strftime("%Y-%m-%d %H:%M:%S"), seconds,
-                stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S"),
-                self.settings.stage1_buffer_hours,
-            )
-            task = asyncio.create_task(
-                self._process_date(date_str, abort, trigger, stage1_deadline_at),
-                name=f"daily-{date_str[:8]}",
-            )
-            task.add_done_callback(_consume_task_exception)
-
-            finished = await self._await_cycle(task, seconds)
-            if not finished:
-                logger.warning(
-                    "到达 %02d:00 触发点，[%s] 上一轮仍未结束：无条件终止，"
-                    "立即尝试开启当天任务",
-                    self.settings.update_hour, date_str,
+            try:
+                await self._one_cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # 常驻进程不能因为一次 clock / sleep / create_task 异常就退出。
+                # 轮次任务内部已有独立兜底，这里只护住调度主循环本身。
+                backoff = min(self.settings.retry_interval_seconds, 60.0)
+                logger.exception(
+                    "调度主循环异常，本轮跳过，%.0f 秒后重新计算触发点", backoff
                 )
-                # 先置信号，阻止 to_thread 里的同步 IO 继续启动新的下载/回传；
-                # 再 cancel，中断纯 async 的模型调用与 sleep。
-                abort.abort(
-                    f"到达 {trigger:%Y-%m-%d %H:%M} 触发点，上一轮被抢占"
-                )
-                task.cancel()
-                await self._settle(task)
+                try:
+                    await self.sleep(backoff)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("调度退避等待失败，直接进入下一轮")
 
-            remaining = max((trigger - self.clock()).total_seconds(), 0.0)
-            if remaining > 0:
-                logger.info("本轮已收束，距离下一触发点还有 %.0f 秒", remaining)
-                await self.sleep(remaining)
+    async def _one_cycle(self) -> None:
+        """单个触发周期；异常由 ``run`` 的主循环兜住并退避重试。"""
+        now = self.clock()
+        # 每轮都按触发时刻重新取当天日期，绝不沿用上一轮的 date_str。
+        date_str = now.strftime("%Y%m%d") + "000000"
+        trigger = next_trigger(now, self.settings.update_hour)
+        seconds = max((trigger - self.clock()).total_seconds(), 0.0)
+        # 缓冲时间：阶段一必须在 trigger - buffer 之前结束单条处理，
+        # 余量留给阶段二（汇总 / 入库 / 回传）与 18:00 抢占收尾。
+        stage1_deadline_at = self.settings.stage1_deadline_at(trigger)
+        abort = AbortSignal()
+
+        logger.info(
+            "[%s] 开启本轮，强制终止线 %s（%.0f 秒后），阶段一单条处理截止 %s（缓冲 %.2fh）",
+            date_str, trigger.strftime("%Y-%m-%d %H:%M:%S"), seconds,
+            stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S"),
+            self.settings.stage1_buffer_hours,
+        )
+        task = asyncio.create_task(
+            self._process_date(date_str, abort, trigger, stage1_deadline_at),
+            name=f"daily-{date_str[:8]}",
+        )
+        task.add_done_callback(_consume_task_exception)
+
+        finished = await self._await_cycle(task, seconds)
+        if not finished:
+            logger.warning(
+                "到达 %02d:00 触发点，[%s] 上一轮仍未结束：无条件终止，"
+                "立即尝试开启当天任务",
+                self.settings.update_hour, date_str,
+            )
+            # 先置信号，阻止 to_thread 里的同步 IO 继续启动新的下载/回传；
+            # 再 cancel，中断纯 async 的模型调用与 sleep。
+            abort.abort(f"到达 {trigger:%Y-%m-%d %H:%M} 触发点，上一轮被抢占")
+            task.cancel()
+            await self._settle(task)
+
+        remaining = max((trigger - self.clock()).total_seconds(), 0.0)
+        if remaining > 0:
+            logger.info("本轮已收束，距离下一触发点还有 %.0f 秒", remaining)
+            await self.sleep(remaining)
 
     @staticmethod
     async def _await_cycle(task: asyncio.Task, seconds: float) -> bool:

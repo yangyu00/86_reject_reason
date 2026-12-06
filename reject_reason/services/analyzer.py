@@ -5,7 +5,9 @@
 2. 缓冲时间倒推的绝对截止（无调度上下文时为 (24 − 缓冲) 小时固定上限）：到点即停止消费新行，把已落盘的结果物化 WA0233 并**正常返回**，
    由 Pipeline 立即回传并继续阶段二；
 3. 结果不常驻内存：SQLite checkpoint 边处理边落盘，物化时按 row_no 流式输出；
-4. 失败只做有限轮补跑，剩余行留在 checkpoint 供同日重跑，绝不阻塞当日交付。
+4. 输入文件**完整解析一遍**：扫描时同时计数、缓存待处理行、产出工作项；
+   失败补跑从 checkpoint 缓存取原始记录，不再回头重读输入；
+5. 失败只做有限轮补跑，剩余行留在 checkpoint 供同日重跑，绝不阻塞当日交付。
 """
 
 from __future__ import annotations
@@ -40,6 +42,10 @@ logger = logging.getLogger(__name__)
 
 INPUT_COLUMN_COUNT = len(INPUT_COLUMNS)
 
+# 补跑时单次从 checkpoint 缓存取回的行数上限：远低于 SQLite 变量上限，
+# 且让「10 万条全失败」场景的内存峰值恒定在几百条记录。
+_RETRY_CACHE_BATCH = 400
+
 
 @dataclass
 class StageDeadline:
@@ -53,6 +59,14 @@ class StageDeadline:
 
     def expired(self) -> bool:
         return self.remaining() <= 0
+
+
+@dataclass
+class _ScanState:
+    """扫描进度：用于判断是否读到了文件末尾（决定 total 是否需要补算）。"""
+
+    total: int = 0
+    exhausted: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +110,17 @@ def iter_input_records(path: Path) -> Iterator[DialogueRecord]:
                 yield normalize_input_row(row)
 
 
+def _count_input_rows(path: Path) -> int:
+    """只数记录数（不构造 DialogueRecord）。
+
+    仅在阶段一被硬截止提前中断、扫描生成器没读到末尾时调用，用来补准 total；
+    正常跑完时不读第二遍。走 csv.reader 而不是按物理行数，保证字段内含换行时
+    仍然对齐记录数。
+    """
+    with path.open("r", encoding="utf-8", newline="") as file:
+        return sum(1 for row in csv.reader(file, delimiter="\t") if row)
+
+
 def _valid_single(text: str) -> bool:
     """模型返回必须含可解析的标签序号 / 自由文本原因 / 分析过程之一。"""
     parsed = parse_model_json(text)
@@ -119,7 +144,8 @@ class DialogueAnalyzer:
     def _deadline_seconds(self) -> float:
         """优先级：演练秒级覆盖 > 调度层绝对截止时刻 > --once 固定上限。
 
-        缓冲语义的关键：调度模式按「下一个触发点 − 缓冲时间」的绝对时刻换算剩余秒数；重启 / 补跑 / 跨日都对齐到同一个绝对时刻。
+        缓冲语义的关键：调度模式按「下一个触发点 − 缓冲时间」的绝对时刻换算剩余秒数；
+        重启 / 补跑 / 跨日都对齐到同一个绝对时刻。
         """
         if self.settings.stage1_deadline_seconds > 0:
             return self.settings.stage1_deadline_seconds
@@ -152,6 +178,30 @@ class DialogueAnalyzer:
         budget = replace(batch_budget(self.settings.model), max_items=max_items)
         estimate = lambda item: REJECTION_REASON_PROMPT.system + self._render(item)
         yield from pack_by_budget(items, render=estimate, budget=budget)
+
+    # ---- 输入扫描：一遍完成计数 / 缓存 / 产出 ----
+    @staticmethod
+    def _scan_input(
+        path: Path,
+        done_nos: set[int],
+        checkpoint: Stage1Checkpoint,
+        state: _ScanState,
+    ) -> Iterator[_WorkItem]:
+        """唯一一次完整解析输入文件。
+
+        逐行累计 total；未完成行顺手缓存进 checkpoint（供补跑复用），再惰性产出。
+        生成器没被消费到末尾时，由调用方显式 ``flush_input()`` 提交剩余缓存。
+        """
+        try:
+            for row_no, record in enumerate(iter_input_records(path)):
+                state.total += 1
+                if row_no in done_nos:
+                    continue
+                checkpoint.cache_input(row_no, record)
+                yield _WorkItem(row_no, record)
+            state.exhausted = True
+        finally:
+            checkpoint.flush_input()
 
     # ---- 单条调用（受硬截止约束） ----
     async def _call_one(self, content: str, validate: Callable[[str], bool]) -> _ModelOutcome:
@@ -212,28 +262,123 @@ class DialogueAnalyzer:
                 failed[row_no] = error
         return done, failed
 
-    # ---- 输入读取 ----
-    @staticmethod
-    def _pending(path: Path, done_nos: set[int]) -> Iterator[_WorkItem]:
-        for row_no, record in enumerate(iter_input_records(path)):
-            if row_no in done_nos:
-                continue
-            yield _WorkItem(row_no, record)
+    # ---- 主轮 / 补跑 ----
+    async def _main_round(
+        self,
+        scan: Iterable[_WorkItem],
+        checkpoint: Stage1Checkpoint,
+        deadline: StageDeadline,
+    ) -> bool:
+        """消费输入流；返回 True 表示因硬截止提前收束。"""
+        for batch in self._batches(scan, self.settings.dialogue_chunk_size):
+            check_abort(self.abort)
+            if deadline.expired():
+                return True
+            done, failed = await self._process_batch(batch, deadline)
+            checkpoint.mark_batch(done, failed)
+            if deadline.expired():
+                return True
+        return False
 
-    @staticmethod
-    def _records_for(path: Path, wanted: set[int]) -> dict[int, DialogueRecord]:
-        """只把补跑需要的行读进内存，避免 10 万条全量驻留。"""
-        if not wanted:
-            return {}
-        found: dict[int, DialogueRecord] = {}
-        for row_no, record in enumerate(iter_input_records(path)):
-            if row_no in wanted:
-                found[row_no] = record
-                if len(found) == len(wanted):
-                    break
-        return found
+    async def _retry_rounds(
+        self,
+        checkpoint: Stage1Checkpoint,
+        deadline: StageDeadline,
+    ) -> tuple[int, bool]:
+        """有限轮补跑；原始记录从 checkpoint 缓存取，不再解析输入文件。"""
+        settings = self.settings
+        retry_rounds = 0
+        for _ in range(settings.stage1_retry_rounds):
+            check_abort(self.abort)
+            if deadline.expired():
+                return retry_rounds, True
+            failed_nos = checkpoint.failed_row_nos(
+                max_attempts=settings.stage1_retry_rounds + 1
+            )
+            if not failed_nos:
+                break
+            wait = min(
+                settings.stage1_retry_interval_seconds * (2 ** retry_rounds),
+                deadline.remaining(),
+            )
+            if wait <= 0:
+                return retry_rounds, True
+            await asyncio.sleep(wait)
+            retry_rounds += 1
+            # 失败行可能多达十万级：按批从 checkpoint 取回并立即消费，
+            # 既不触发 SQLite「too many SQL variables」，也不把全量记录堆进内存。
+            for offset in range(0, len(failed_nos), _RETRY_CACHE_BATCH):
+                chunk = failed_nos[offset : offset + _RETRY_CACHE_BATCH]
+                records = checkpoint.cached_input_rows(set(chunk))
+                items = [
+                    _WorkItem(row_no, records[row_no])
+                    for row_no in chunk
+                    if row_no in records
+                ]
+                for batch in self._batches(iter(items), settings.dialogue_chunk_size):
+                    check_abort(self.abort)
+                    if deadline.expired():
+                        return retry_rounds, True
+                    done, failed = await self._process_batch(batch, deadline)
+                    checkpoint.mark_batch(done, failed)
+            logger.info(
+                "失败补跑第 %d 轮结束，剩余处理时间 %.0fs",
+                retry_rounds, deadline.remaining(),
+            )
+            if deadline.expired():
+                return retry_rounds, True
+        return retry_rounds, False
 
-    # ---- 主流程 ----
+    # ---- 收尾与交付 ----
+    def _finish(
+        self,
+        date_str: str,
+        csv_path: Path,
+        checkpoint: Stage1Checkpoint,
+        total: int,
+        deadline_hit: bool,
+        deadline_seconds: float,
+        started: float,
+        retry_rounds: int,
+    ) -> Stage1Outcome:
+        check_abort(self.abort)
+        processed, business_types = checkpoint.materialize(csv_path)
+        unprocessed = max(0, total - processed)
+        duration = time.monotonic() - started
+        absolute = (
+            self.stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S")
+            if self.stage1_deadline_at is not None
+            else "演练/--once"
+        )
+        if deadline_hit:
+            logger.error(
+                "[%s] 阶段一单条处理已到截止（本轮上限 %.1f 秒 / %.2f 小时，"
+                "绝对截止=%s）：已处理 %d/%d 条，"
+                "终止单条处理；按已处理部分生成 WA0233 并继续阶段二",
+                date_str, deadline_seconds, deadline_seconds / 3600,
+                absolute, processed, total,
+            )
+        elif unprocessed:
+            logger.warning(
+                "[%s] 阶段一仍有 %d/%d 条未完成（模型失败），按已处理部分交付；"
+                "未完成行保留在 checkpoint 供同日重跑",
+                date_str, unprocessed, total,
+            )
+        else:
+            logger.info("[%s] 阶段一完成：%d 条明细，耗时 %.1fs", date_str, processed, duration)
+        return Stage1Outcome(
+            csv_path=csv_path,
+            total_rows=total,
+            processed_rows=processed,
+            unprocessed_rows=unprocessed,
+            partial=unprocessed > 0,
+            deadline_hit=deadline_hit,
+            duration_seconds=duration,
+            retry_rounds=retry_rounds,
+            business_types=frozenset(business_types),
+        )
+
+    # ---- 主流程编排 ----
     async def run(self, date_str: str) -> Stage1Outcome:
         settings = self.settings
         check_abort(self.abort)
@@ -245,117 +390,34 @@ class DialogueAnalyzer:
         csv_path = settings.csv_path(date_str)
         checkpoint = Stage1Checkpoint(settings.checkpoint_path(date_str))
         try:
-            total = sum(1 for _ in iter_input_records(input_path))
             done_nos = checkpoint.done_row_nos()
             logger.info(
-                "阶段一启动: %s，共 %d 条，checkpoint 已完成 %d 条，"
+                "阶段一启动: %s，checkpoint 已完成 %d 条，"
                 "单条处理剩余 %.2f 小时（绝对截止=%s，缓冲=%.2fh）",
-                input_path, total, len(done_nos), deadline_seconds / 3600,
+                input_path, len(done_nos), deadline_seconds / 3600,
                 self.stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S")
                 if self.stage1_deadline_at is not None else "无调度上下文",
                 settings.stage1_buffer_hours,
             )
 
-            deadline_hit = False
-            retry_rounds = 0
+            state = _ScanState()
+            scan = self._scan_input(input_path, done_nos, checkpoint, state)
+            hit_main = await self._main_round(scan, checkpoint, deadline)
+            checkpoint.flush_input()
 
-            # 主轮：到点即停，不再消费新行
-            for batch in self._batches(
-                self._pending(input_path, done_nos), settings.dialogue_chunk_size
-            ):
-                check_abort(self.abort)
-                if deadline.expired():
-                    deadline_hit = True
-                    break
-                done, failed = await self._process_batch(batch, deadline)
-                checkpoint.mark_done(done)
-                checkpoint.mark_failed(failed)
-                if deadline.expired():
-                    deadline_hit = True
-                    break
+            # 生成器读到了末尾 → total 由这一遍扫描直接得出；
+            # 被硬截止中途掐断 → 补一次「只数记录」的轻量读取，保证指标准确。
+            total = state.total if state.exhausted else _count_input_rows(input_path)
+            logger.info(
+                "输入扫描完成: 共 %d 条，已完成 %d 条（完整解析 %s）",
+                total, len(done_nos), "一遍" if state.exhausted else "截断后补算",
+            )
 
-            # 有限补跑：同样受硬截止约束，不再无限循环
-            for _ in range(settings.stage1_retry_rounds):
-                check_abort(self.abort)
-                if deadline.expired():
-                    deadline_hit = True
-                    break
-                failed_nos = checkpoint.failed_row_nos(
-                    max_attempts=settings.stage1_retry_rounds + 1
-                )
-                if not failed_nos:
-                    break
-                wait = min(
-                    settings.stage1_retry_interval_seconds * (2 ** retry_rounds),
-                    deadline.remaining(),
-                )
-                if wait <= 0:
-                    deadline_hit = True
-                    break
-                await asyncio.sleep(wait)
-                retry_rounds += 1
-                records = self._records_for(input_path, set(failed_nos))
-                items = [
-                    _WorkItem(row_no, records[row_no])
-                    for row_no in failed_nos
-                    if row_no in records
-                ]
-                for batch in self._batches(iter(items), settings.dialogue_chunk_size):
-                    check_abort(self.abort)
-                    if deadline.expired():
-                        deadline_hit = True
-                        break
-                    done, failed = await self._process_batch(batch, deadline)
-                    checkpoint.mark_done(done)
-                    checkpoint.mark_failed(failed)
-                logger.info(
-                    "失败补跑第 %d 轮结束，剩余处理时间 %.0fs",
-                    retry_rounds, deadline.remaining(),
-                )
-                if deadline.expired():
-                    deadline_hit = True
-                    break
-
-            if deadline.expired():
-                deadline_hit = True
-
-            # 被抢占的轮次不物化、不回传；checkpoint 中已落盘的行保留，
-            # 同日若需续跑可由 --once 复用。
-            check_abort(self.abort)
-            # 无论完整还是部分，都按 checkpoint 中已完成的行物化 WA0233
-            processed, business_types = checkpoint.materialize(csv_path)
-            unprocessed = max(0, total - processed)
-            duration = time.monotonic() - started
-
-            if deadline_hit:
-                logger.error(
-                    "[%s] 阶段一单条处理已到截止（本轮上限 %.1f 秒 / %.2f 小时，"
-                    "绝对截止=%s）：已处理 %d/%d 条，"
-                    "终止单条处理；按已处理部分生成 WA0233 并继续阶段二",
-                    date_str, deadline_seconds, deadline_seconds / 3600,
-                    self.stage1_deadline_at.strftime("%Y-%m-%d %H:%M:%S")
-                    if self.stage1_deadline_at is not None else "演练/--once",
-                    processed, total,
-                )
-            elif unprocessed:
-                logger.warning(
-                    "[%s] 阶段一仍有 %d/%d 条未完成（模型失败），按已处理部分交付；"
-                    "未完成行保留在 checkpoint 供同日重跑",
-                    date_str, unprocessed, total,
-                )
-            else:
-                logger.info("[%s] 阶段一完成：%d 条明细，耗时 %.1fs", date_str, processed, duration)
-
-            return Stage1Outcome(
-                csv_path=csv_path,
-                total_rows=total,
-                processed_rows=processed,
-                unprocessed_rows=unprocessed,
-                partial=unprocessed > 0,
-                deadline_hit=deadline_hit,
-                duration_seconds=duration,
-                retry_rounds=retry_rounds,
-                business_types=frozenset(business_types),
+            retry_rounds, hit_retry = await self._retry_rounds(checkpoint, deadline)
+            deadline_hit = hit_main or hit_retry or deadline.expired()
+            return self._finish(
+                date_str, csv_path, checkpoint, total, deadline_hit,
+                deadline_seconds, started, retry_rounds,
             )
         finally:
             checkpoint.close()

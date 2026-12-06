@@ -18,6 +18,14 @@ HOST_UID="$(id -u)"
 HOST_GID="$(id -g)"
 # 日志落在挂载卷里，容器删掉也还在；output/ 已被 .gitignore 与清理正则排除
 LOG_FILE="${RR_RUN_LOG:-${PROJECT_ROOT}/output/run.log}"
+# 归档日志上限：超过后只保留后半段，避免每次 stop/重启都无限追加
+RUN_LOG_MAX_BYTES="${RUN_LOG_MAX_BYTES:-20971520}"   # 20 MiB
+# 容器 json-file 日志轮转（默认驱动）；daemon 使用其它日志驱动时可设 DOCKER_LOG_LIMIT=0
+DOCKER_LOG_LIMIT="${DOCKER_LOG_LIMIT:-1}"
+DOCKER_LOG_MAX_SIZE="${DOCKER_LOG_MAX_SIZE:-10m}"
+DOCKER_LOG_MAX_FILE="${DOCKER_LOG_MAX_FILE:-3}"
+# 长驻进程意外退出后自动拉起；一次性任务不用
+RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 # 后台启动后等待几秒做「秒退检测」，0 表示关闭自检
 STARTUP_CHECK_SECONDS="${STARTUP_CHECK_SECONDS:-3}"
 
@@ -88,6 +96,23 @@ archive_logs() {
         printf '\n===== %s  container=%s =====\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$CONTAINER_NAME"
         docker logs --timestamps "$CONTAINER_NAME" 2>&1 || true
     } >> "$LOG_FILE" || echo "警告: 日志归档写入失败: $LOG_FILE" >&2
+    trim_run_log
+}
+
+trim_run_log() {
+    [[ -f "$LOG_FILE" ]] || return 0
+    local size keep
+    size="$(stat -c %s "$LOG_FILE" 2>/dev/null || printf '0')"
+    if ! [[ "$size" =~ ^[0-9]+$ ]] || (( size <= RUN_LOG_MAX_BYTES )); then
+        return 0
+    fi
+    keep=$(( RUN_LOG_MAX_BYTES / 2 ))
+    if tail -c "$keep" "$LOG_FILE" > "${LOG_FILE}.trim" 2>/dev/null \
+        && mv -f "${LOG_FILE}.trim" "$LOG_FILE" 2>/dev/null; then
+        echo "归档日志超过 ${RUN_LOG_MAX_BYTES} 字节，已保留最近 ${keep} 字节: $LOG_FILE" >&2
+    else
+        rm -f "${LOG_FILE}.trim" 2>/dev/null || true
+    fi
 }
 
 # 处理同名残留容器：running 直接拒绝；exited 先归档日志再清理，保证不丢证据、不挡重启
@@ -129,6 +154,11 @@ usage() {
   DETACH=0                     前台运行（占用终端，实时日志；退出即自动清理容器）
   STARTUP_CHECK_SECONDS=3      后台启动后的秒退检测等待秒数，0 = 关闭
   RR_RUN_LOG=...               日志归档路径，默认 <项目根>/output/run.log
+  RUN_LOG_MAX_BYTES=20971520   归档日志上限，超过后只保留最近一半
+  RESTART_POLICY=unless-stopped 长驻容器退出后的重启策略（no = 关闭）
+  DOCKER_LOG_LIMIT=1           1=限制容器 json-file 日志；非 json-file 驱动设 0
+  DOCKER_LOG_MAX_SIZE=10m      容器单份日志上限
+  DOCKER_LOG_MAX_FILE=3        容器日志保留份数
 
 后台模式不使用 --rm：启动失败时容器与日志都会保留，可直接
   docker logs 86_reject_reason / ./run.sh logs / less output/run.log
@@ -232,6 +262,19 @@ DOCKER_ARGS=(
 if [[ "$DETACH" == "1" ]]; then
     # 不加 --rm：秒退时 Docker 会把容器连同 json-file 日志一起删掉，等于毁掉唯一线索
     DOCKER_ARGS+=(-d)
+    # 长驻模式：进程意外退出自动拉起，且 docker 日志按大小轮转，避免无限增长。
+    # 一次性任务（once / cleanup / test / shell）不加重启策略，跑完即止。
+    case "$MODE" in
+        all|both|serve|api|schedule)
+            DOCKER_ARGS+=(--restart "$RESTART_POLICY")
+            if [[ "$DOCKER_LOG_LIMIT" == "1" ]]; then
+                DOCKER_ARGS+=(
+                    --log-opt "max-size=${DOCKER_LOG_MAX_SIZE}"
+                    --log-opt "max-file=${DOCKER_LOG_MAX_FILE}"
+                )
+            fi
+            ;;
+    esac
 else
     # 前台模式日志直接打终端，无需留容器；退出即由 Docker 自动清理
     DOCKER_ARGS+=(--rm -i)
@@ -267,6 +310,10 @@ if [[ "$DETACH" == "1" ]]; then
 
     if [[ "$STARTUP_CHECK_SECONDS" != "0" ]]; then
         sleep "$STARTUP_CHECK_SECONDS"
+        restarts="$(docker inspect -f '{{.RestartCount}}' "$CONTAINER_NAME" 2>/dev/null || echo 0)"
+        if [[ "$restarts" =~ ^[0-9]+$ ]] && (( restarts > 0 )); then
+            echo "警告: 容器已自动重启 ${restarts} 次（可能处于崩溃循环），请查 ./run.sh logs" >&2
+        fi
         state="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || echo missing)"
         if [[ "$state" != "running" && "$state" != "missing" ]]; then
             code="$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null || echo '?')"

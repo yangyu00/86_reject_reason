@@ -12,7 +12,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# 与 settings.py 共用同一个项目根定义，避免两处各算一次产生漂移。
+from .settings import PROJECT_ROOT
+
 DEFAULT_ENV_PATH = PROJECT_ROOT / ".env"
 
 
