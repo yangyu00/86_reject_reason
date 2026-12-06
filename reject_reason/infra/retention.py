@@ -109,11 +109,11 @@ class RetentionPolicy:
             ).prune(cutoff_str, dry_run)
             if dry_run:
                 logger.info(
-                    "[dry-run] 将删除 ABtext 中早于 %s 的 %d 行",
+                    "[dry-run] 将删除 daily_rejection_summary 中早于 %s 的 %d 行",
                     cutoff_str, stats["local_sqlite"],
                 )
             elif stats["local_sqlite"]:
-                logger.info("保留期清理: ABtext 删除 %d 行", stats["local_sqlite"])
+                logger.info("保留期清理: daily_rejection_summary 删除 %d 行", stats["local_sqlite"])
         except Exception:
             logger.exception("保留期清理: 本地 SQLite 清理失败")
 

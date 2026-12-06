@@ -1,6 +1,6 @@
 """查询 API 的日期抽取提示词。
 
-输出格式与库内 ``ABtext.date`` 保持一致（8 位 ``YYYYMMDD``，无分隔符），
+输出格式与库内 ``daily_rejection_summary.date`` 保持一致（8 位 ``YYYYMMDD``，无分隔符），
 避免查询时还要做一次格式转换；``normalize_date`` 仍会兜底容错。
 """
 

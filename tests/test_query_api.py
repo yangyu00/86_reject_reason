@@ -164,7 +164,7 @@ class QueryServiceTest(unittest.TestCase):
         self.assertEqual(self.repo.prune(DATE, dry_run=True), 1)
         self.assertEqual(self.repo.prune(DATE, dry_run=False), 1)
         with sqlite3.connect(self.settings.sqlite_path) as conn:
-            dates = [r[0] for r in conn.execute('SELECT "date" FROM "ABtext"')]
+            dates = [r[0] for r in conn.execute('SELECT "date" FROM "daily_rejection_summary"')]
         self.assertEqual(set(dates), {DATE})
 
     def test_serve_validation_needs_only_model_credentials(self):

@@ -55,7 +55,7 @@
 ├── output/                               # 唯一输出目录
 │   ├── WA0233{YYYYMMDD000000}.csv
 │   ├── WA0235{YYYYMMDDHHMMSS}.txt       # 每个业务类型一份
-│   ├── results.db                       # 本地 SQLite 汇总库（ABtext 表，运行期生成）
+│   ├── results.db                       # 本地 SQLite 汇总库（daily_rejection_summary 表，运行期生成）
 │   └── .state/stage1_{YYYYMMDD}.db      # 阶段一 checkpoint
 ├── reject_reason/
 │   ├── __main__.py / scheduler.py        # CLI 与每日调度
@@ -88,7 +88,7 @@
 
 1. **SFTP 取数**：远端每天只生成一个待处理文件。`SftpGateway.fetch_daily()` 列出远端输入目录，按 `F09174{当天8位日期}{6位时间}.csv` 发现（精确文件名优先），落 `.part` 后原子替换到 `inbox/F09174{date_str}.csv`，并二次校验非空。未就绪时由 `DailyScheduler` 每 10 分钟重试。同一天匹配到多个候选时，`select_daily_input()` 按文件名排序取最后一个并打 WARNING；一个都没匹配到返回 `None`。
 2. **逐条分析 → WA0233 → 回传**：`DialogueAnalyzer` 对每条对话调一次大模型，产出「分析过程」和标准「拒绝原因」，写出 `output/WA0233{YYYYMMDD000000}.csv`，`Pipeline` 立刻调 `upload_detail()` 回传远端。
-3. **占比 + 建议 → WA0235 → 入库 + 回传**：`BusinessSummarizer` 按业务类型统计拒绝原因占比，用 LLM 分段生成再分层归纳出优化建议，每个业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，批量写入本地 SQLite 库的 `ABtext` 表，最后 `upload_summaries()` 回传。
+3. **占比 + 建议 → WA0235 → 入库 + 回传**：`BusinessSummarizer` 按业务类型统计拒绝原因占比，用 LLM 分段生成再分层归纳出优化建议，每个业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，批量写入本地 SQLite 库的 `daily_rejection_summary` 表，最后 `upload_summaries()` 回传。
 
 ---
 
@@ -195,7 +195,7 @@ usable = min(
 2. 分布块后 **2 个空行 + 80 个 `=` + 1 个空行**；
 3. 分层归纳后的优化建议原文。
 
-落盘内容 = `f"{日期}\t{业务类型}\t{body}"`；入库本地 SQLite 的 `ABtext.text` 存的是 `body`（不含前缀），`number` 为该业务当日明细条数。业务类型取「当日实际明细 ∩ 白名单」，没有明细的业务不生成汇总。`io_samples/` 三份样例与程序产物同源，`tests/` 会逐段核验格式。
+落盘内容 = `f"{日期}\t{业务类型}\t{body}"`；入库本地 SQLite 的 `daily_rejection_summary.text` 存的是 `body`（不含前缀），`number` 为该业务当日明细条数。业务类型取「当日实际明细 ∩ 白名单」，没有明细的业务不生成汇总。`io_samples/` 三份样例与程序产物同源，`tests/` 会逐段核验格式。
 
 ### 常量与表结构全文（L1 复刻用）
 
@@ -252,7 +252,7 @@ usable = min(
 
 物化按 `SELECT row_no, payload FROM stage1_rows WHERE status='done' ORDER BY row_no` 流式输出。
 
-**汇总库表 `ABtext`**（默认 `output/results.db`，标准库 sqlite3）
+**汇总库表 `daily_rejection_summary`**（默认 `output/results.db`，标准库 sqlite3）
 
 | 列 | 类型 | 约束 |
 | --- | --- | --- |
@@ -262,7 +262,7 @@ usable = min(
 | number | INTEGER | NOT NULL |
 | text | TEXT | NOT NULL（存 `body`，不含 `日期\t业务类型\t` 前缀） |
 
-索引 `idx_abtext_date_type ON "ABtext" ("date", "type")`；写入列序 `(date, type, number, text)`；连接开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=30000`。
+索引 `idx_abtext_date_type ON "daily_rejection_summary" ("date", "type")`；写入列序 `(date, type, number, text)`；连接开启 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=30000`。
 
 **文件名正则**
 
@@ -412,7 +412,7 @@ python -m unittest discover -s tests -v
 
 | 契约 | 写侧 | 读侧 |
 | --- | --- | --- |
-| 表结构 | `ABtext(date, type, number, text)` | `get_infos` 取 `type, number, text`，按 `date` 过滤 |
+| 表结构 | `daily_rejection_summary(date, type, number, text)` | `get_infos` 取 `type, number, text`，按 `date` 过滤 |
 | 正文分隔 | `_DISTRIBUTION_SEPARATOR = "\n\n" + "="*80 + "\n\n"` | `text.split("="*80)` 拆成「占比分布 / 优化建议」 |
 | 占比行 | `f"{label:<60} {percent:^40}\n"`（基准 101 字符；行尾填充空格允许被裁剪，见第 9 节样例口径） | 按行尾 `xx.xx%` 正则取标签，不依赖总宽度 |
 
@@ -453,7 +453,7 @@ curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
 
 - **EchoAll 是近似值**：库里只存了每个业务的占比，没有 WA0233 明细行。全量查询是用各业务 `number` 把占比还原成条数、累加后再算总体占比，两次取整会有累计误差，长尾标签更明显。
 - **EchoOne 是精确值**：直接用库里存的该业务百分比，不经二次换算。
-- 要拿到真正精确的全量占比，需要把明细落库（或给 `ABtext` 加一列存原始 Counter），这会改变写侧契约，当前未做。
+- 要拿到真正精确的全量占比，需要把明细落库（或给 `daily_rejection_summary` 加一列存原始 Counter），这会改变写侧契约，当前未做。
 - 明确日期（`20261201` / `2026-12-01` / `2026年12月1日` 等）本地直接命中，不再等一次模型往返；相对日期仍由 LLM 抽取，解析失败会流式返回「请指定查询日期」。本地匹配比 `normalize_date()` 严格，不会把手机号或策略 id 误判为日期。
 
 ### 数据生命周期
@@ -486,7 +486,7 @@ curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
 | --- | --- | --- |
 | 长久运行 | 调度主循环 `try/except` 自愈 + 退避；容器 `--restart unless-stopped`；所有连接 / 临时目录均成对释放 | 同步 SFTP 线程无法强杀，靠中止信号 + 5 秒收尾；宿主机重启 / OOM 不在程序保证范围 |
 | 每日必有回传文件 | 阶段一异常降级为 0 行；`_ensure_detail_csv` 补 0 字节 WA0233；`_ensure_summary_txt` 补同构占位 WA0235；回传拿不到文件抛异常而非静默返回 0 | 兜底表达「当日无有效明细」，不是伪造结果；占位不入库；SFTP 整体不可达时本地产物仍在、远端收不到，`metrics` 如实记失败 |
-| 磁盘不无限增长 | 保留期按契约日期 + mtime 清理过期 `.part` / `.tmp` / `-wal` / `-shm`（含远端 `.tmp`）；输入缓存完成即释放；容器日志轮转、归档日志裁剪 | 依赖每轮收束后执行清理；`ABtext` 用 DELETE 不 VACUUM，高水位不回收但 30 天滚动有界 |
+| 磁盘不无限增长 | 保留期按契约日期 + mtime 清理过期 `.part` / `.tmp` / `-wal` / `-shm`（含远端 `.tmp`）；输入缓存完成即释放；容器日志轮转、归档日志裁剪 | 依赖每轮收束后执行清理；`daily_rejection_summary` 用 DELETE 不 VACUUM，高水位不回收但 30 天滚动有界 |
 
 几个可观测字段：`metrics` 里的 `fallback_outputs`、`stage1_error`、`stage2_error`、`detail_uploaded`、`summary_uploaded`。建议对 `fallback_outputs=True` 或任一回传为 `False` 配告警——降级现在看得见，但不会自动修复模型或输入。
 

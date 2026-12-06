@@ -22,7 +22,7 @@ _PERCENT_AT_END_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*$")
 
 
 def normalize_date(value: object) -> str:
-    """把 LLM 抽取的日期统一成库内 ``ABtext.date`` 的 8 位 ``YYYYMMDD``。
+    """把 LLM 抽取的日期统一成库内 ``daily_rejection_summary.date`` 的 8 位 ``YYYYMMDD``。
 
     容错覆盖 ``20261201`` / ``2026-12-01`` / ``2026/12/1`` / ``2026年12月1日`` /
     ``20261201000000`` 等常见写法；无法识别返回空串，由路由层提示用户补充日期。

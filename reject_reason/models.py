@@ -63,7 +63,7 @@ class AnalysisResult:
 
 @dataclass(frozen=True)
 class SummaryRecord:
-    """写入本地 SQLite ABtext 表的一行。"""
+    """写入本地 SQLite daily_rejection_summary 表的一行。"""
 
     date: str
     business_type: str

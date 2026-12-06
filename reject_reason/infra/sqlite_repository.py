@@ -1,4 +1,4 @@
-"""汇总结果本地 SQLite 仓储：写侧入库 + 读侧查询共用同一张 ``ABtext`` 表。
+"""汇总结果本地 SQLite 仓储：写侧入库 + 读侧查询共用同一张 ``daily_rejection_summary`` 表。
 
 sqlite3 为 Python 标准库，无需安装驱动或配置主机 / 账号；库文件默认落在
 ``output/results.db``，可通过 ``RR_SQLITE_DB_PATH`` 指定。
@@ -18,7 +18,7 @@ from ..models import SummaryRecord
 logger = logging.getLogger(__name__)
 
 CREATE_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS "ABtext" (
+CREATE TABLE IF NOT EXISTS "daily_rejection_summary" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT,
     "date" TEXT NOT NULL,
     "type" TEXT NOT NULL,
@@ -28,11 +28,11 @@ CREATE TABLE IF NOT EXISTS "ABtext" (
 """
 
 CREATE_INDEX_SQL = """
-CREATE INDEX IF NOT EXISTS "idx_abtext_date_type" ON "ABtext" ("date", "type")
+CREATE INDEX IF NOT EXISTS "idx_abtext_date_type" ON "daily_rejection_summary" ("date", "type")
 """
 
 INSERT_SQL = (
-    'INSERT INTO "ABtext" ("date", "type", "number", "text") VALUES (?, ?, ?, ?)'
+    'INSERT INTO "daily_rejection_summary" ("date", "type", "number", "text") VALUES (?, ?, ?, ?)'
 )
 
 
@@ -100,11 +100,11 @@ class ResultRepository:
         conn = self._connect()
         try:
             if retrieval_type is None:
-                sql = 'SELECT "type", "number", "text" FROM "ABtext" WHERE "date" = ? ORDER BY "type"'
+                sql = 'SELECT "type", "number", "text" FROM "daily_rejection_summary" WHERE "date" = ? ORDER BY "type"'
                 params: tuple = (recall_date,)
             else:
                 sql = (
-                    'SELECT "type", "number", "text" FROM "ABtext" '
+                    'SELECT "type", "number", "text" FROM "daily_rejection_summary" '
                     'WHERE "date" = ? AND "type" = ? ORDER BY "type"'
                 )
                 params = (recall_date, retrieval_type)
@@ -115,7 +115,7 @@ class ResultRepository:
                 ]
             except sqlite3.OperationalError as exc:
                 if "no such table" in str(exc).lower():
-                    logger.info("ABtext 表尚未创建（写侧还未跑过），返回空结果")
+                    logger.info("daily_rejection_summary 表尚未创建（写侧还未跑过），返回空结果")
                     return []
                 raise
         finally:
@@ -124,7 +124,7 @@ class ResultRepository:
     def count_rows(self) -> int:
         conn = self._connect()
         try:
-            row = conn.execute('SELECT COUNT(*) FROM "ABtext"').fetchone()
+            row = conn.execute('SELECT COUNT(*) FROM "daily_rejection_summary"').fetchone()
             return int(row[0]) if row else 0
         except sqlite3.OperationalError:
             return 0
@@ -137,11 +137,11 @@ class ResultRepository:
         try:
             if dry_run:
                 row = conn.execute(
-                    'SELECT COUNT(*) FROM "ABtext" WHERE "date" < ?', (cutoff_date,)
+                    'SELECT COUNT(*) FROM "daily_rejection_summary" WHERE "date" < ?', (cutoff_date,)
                 ).fetchone()
                 return int(row[0]) if row else 0
             cursor = conn.execute(
-                'DELETE FROM "ABtext" WHERE "date" < ?', (cutoff_date,)
+                'DELETE FROM "daily_rejection_summary" WHERE "date" < ?', (cutoff_date,)
             )
             conn.commit()
             return max(cursor.rowcount, 0)

@@ -27,7 +27,7 @@ class SqliteRepositoryTest(unittest.TestCase):
             repo.save_all([SummaryRecord("20261202", "FTTR", 1, "建议正文C")])
             with sqlite3.connect(db) as conn:
                 rows = conn.execute(
-                    'SELECT "date", "type", "number", "text" FROM "ABtext" ORDER BY "id"'
+                    'SELECT "date", "type", "number", "text" FROM "daily_rejection_summary" ORDER BY "id"'
                 ).fetchall()
             self.assertEqual(
                 rows,
@@ -45,7 +45,7 @@ class SqliteRepositoryTest(unittest.TestCase):
             good = SummaryRecord("20261201", "流量包", 2, "正常")
             self.assertEqual(ResultRepository(db).save_all([bad, good]), 1)
             with sqlite3.connect(db) as conn:
-                rows = conn.execute('SELECT "type" FROM "ABtext"').fetchall()
+                rows = conn.execute('SELECT "type" FROM "daily_rejection_summary"').fetchall()
             self.assertEqual(rows, [("流量包",)])
 
     def test_default_sqlite_path_follows_output_dir(self):

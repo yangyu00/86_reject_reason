@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 EMPTY_SUGGESTION = "（本业务当日优化建议生成失败，请人工复核）"
 # 当日完全没有可分析明细时，占位 WA0235 的业务类型标记。
-# 不写入 ABtext，仅用于保证「每天都有回传文件」，不污染查询库业务白名单。
+# 不写入 daily_rejection_summary，仅用于保证「每天都有回传文件」，不污染查询库业务白名单。
 EMPTY_BUSINESS_TYPE = "（当日无数据）"
 FALLBACK_SUGGESTION = (
     "### 综合优化建议\n"
