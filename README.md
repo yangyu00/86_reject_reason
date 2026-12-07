@@ -61,6 +61,9 @@
 │   ├── __main__.py / scheduler.py        # CLI 与每日调度
 │   ├── supervisor.py                     # --all：server + 调度双进程看护
 │   ├── settings.py / models.py           # 配置与数据契约
+│   ├── logging_conf.py                   # 统一日志格式（全项目唯一定义处）
+│   ├── dotenv.py                         # 轻量 .env 加载（仅标准库）
+│   ├── abort.py                          # 调度抢占信号与边界检查
 │   ├── prompts/                          # Prompt 值对象、28 类标签、本地对齐
 │   ├── infra/                            # 模型 / SFTP / 本地 SQLite / TPM 限流 / 保留期
 │   ├── api/                              # 读侧查询层：两个 Echo 接口 + 解析 + NDJSON 流
@@ -135,7 +138,7 @@
 - 到点后**不再重试、不再等待**，`asyncio.wait_for` 的超时取「剩余时间」与 `RR_MODEL_TIMEOUT_SECONDS + 5` 的较小值，在途单条调用按该超时截断；
 - 部分交付时 WA0233 只含已处理行，保持输入相对顺序（行号不连续是预期行为）；
 - `Stage1Outcome` 给出 `csv_path / total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / duration_seconds / retry_rounds / business_types`；`PipelineResult.metrics` 给出 `total_rows / processed_rows / unprocessed_rows / partial / deadline_hit / stage1_duration_seconds / stage1_retry_rounds / summary_files / detail_uploaded / summary_uploaded`；调度层只打 WARNING，不反复重试当天；
-- 配置：`RR_STAGE1_BUFFER_HOURS=4`（默认 4 小时）。旧键 `RR_STAGE1_DEADLINE_HOURS` 已废弃，若仍配置则按 `24 − 旧值` 自动换算（20 → 4），`Settings.from_env()` 会打一条 INFO 提示；`RR_STAGE1_DEADLINE_SECONDS>0` 时改为「从启动算 N 秒」，用于压测 / 演练 / 离线回归；
+- 配置：`RR_STAGE1_BUFFER_HOURS=4`（默认 4 小时）。`RR_STAGE1_DEADLINE_SECONDS>0` 时改为「从启动算 N 秒」，用于压测 / 演练 / 离线回归；
 - **无调度上下文**（`--once`、查询 API）时退回 `(24 − 缓冲)` 小时的固定上限，默认即 20 小时；
 - 若程序在 14:00 之后才启动（重启补跑），阶段一剩余秒数为 0，不消费新行，直接按 checkpoint 已有行交付并进入阶段二。
 
@@ -347,7 +350,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 | 保留期 | `RR_RETENTION_DAYS` / `RR_RETENTION_DRY_RUN` / `RR_REMOTE_RETENTION_ENABLED` | `30` / `false` / `true` |
 | 查询 API / 一键启动 | `--serve` / `--all` / `--host` / `RR_SERVER_PORT`（兼容 `PORT`）/ `pip install -e ".[web]"` | 不开 / `run.sh` 默认开 / `0.0.0.0` / `20087` |
 
-完整列表与取值范围见 `.env.example`；`Settings.from_env()` 用一张声明表集中读取环境变量（字段名 / 键 / 类型 / 默认值只写一次），`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。原先定义但从未生效的 `RR_STAGE2_DEADLINE_SECONDS` 已移除；旧 `.env` 里若仍保留该键会被安全忽略。
+完整列表与取值范围见 `.env.example`；`Settings.from_env()` 用一张声明表集中读取环境变量（字段名 / 键 / 类型 / 默认值只写一次），`Settings.validate()` 会校验小时数、并发数、TPM 参数、上下文窗口、保留天数等。
 
 > 合法边界（`Settings.validate()`，见 `reject_reason/settings.py`）：`RR_UPDATE_HOUR` 0~23；`RR_STAGE1_BUFFER_HOURS` ∈ [0, 24)；`RR_STAGE1_DEADLINE_SECONDS` ≥ 0；`RR_STAGE1_RETRY_ROUNDS` ≥ 0；`RR_STAGE1_RETRY_INTERVAL_SECONDS` > 0；`RR_MAX_CONCURRENCY` ≥ 1；`RR_MODEL_TPM_LIMIT` > 0；`RR_MODEL_TPM_WINDOW_SECONDS` > 0；`RR_MODEL_TPM_SAFETY_RATIO` / `RR_MODEL_BUDGET_SAFETY_RATIO` ∈ (0, 1]；`RR_MODEL_TOKENS_PER_CHAR` > 0；`RR_MODEL_CONTEXT_WINDOW` > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_INPUT_TOKENS` ≥ 0（0 = 关闭输入硬顶），启用时须 > `RR_MODEL_MAX_OUTPUT_TOKENS` + 1024；`RR_MODEL_MAX_RETRIES` / `RR_MODEL_MAX_429_RETRIES` ≥ 0；`RR_RETENTION_DAYS` ≥ 1。超出时抛 `ConfigurationError`，`main()` 返回退出码 2。
 
@@ -385,9 +388,9 @@ python -m unittest discover -s tests -v
 
 `tests/test_buffer_and_context.py` 覆盖：缓冲时间倒推的绝对截止（18:00 − 4h = 14:00）、旧键 `20 → 4` 自动换算、`--once` 退化为 20h 固定上限、绝对时刻 / 演练秒数 / 固定上限三者的优先级、14:00 后启动剩余秒数为 0；以及输入硬上限：`min(context_window, max_input_tokens)` 生效、下限保护不反超硬顶、超长单条被裁剪、**分段 + 多层归纳全链路实际发出的每条 prompt 粗估均 ≤ 16384**、`max_input_tokens=0` 可关闭约束。
 
-`tests/test_optimizations.py` 覆盖本轮优化：TPM 限流锁外等待与结算唤醒、checkpoint WAL + 合并事务 + 输入行缓存、阶段一输入完整解析一遍且补跑不回读、阶段二有界任务池（并发上限 / 单条补位 / 结果顺序）、查询日期本地短路、配置声明表与 dataclass 默认值一致性。
+`tests/test_optimizations.py` 覆盖：TPM 限流锁外等待与结算唤醒、checkpoint WAL + 合并事务 + 输入行缓存、阶段一输入完整解析一遍且补跑不回读、阶段二有界任务池（并发上限 / 单条补位 / 结果顺序）、查询日期本地短路、配置声明表与 dataclass 默认值一致性。
 
-`tests/test_model_output_format.py` 复现线上 `parsed_keys=[] parsed='{}'` 的畸形返回并回归修复：裸值 + 未转义引号 + 跨行、中文标点、代码块 / `<think>` 前缀、垃圾文本诊断、缺字段仍拒绝，以及 `ModelClient._response_content` 不再因该返回触发重试。
+`tests/test_model_output_format.py` 复现线上 `parsed_keys=[] parsed='{}'` 的畸形返回：裸值 + 未转义引号 + 跨行、中文标点、代码块 / `<think>` 前缀、垃圾文本诊断、缺字段仍拒绝，以及 `ModelClient._response_content` 不因该返回触发重试。
 
 `tests/test_contracts.py` 的 WA0235 样例测试以当前样例为 golden：由首行推导基准宽度，校验分布块结构 / 降序 / 占比求和，并验证读侧 `stats_str2dict` 能从真实样例分布块（含被裁剪行尾的行）还原占比。
 
@@ -401,7 +404,7 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 10. 兼容性说明
+## 10. 模型输出兜底
 
 - 阶段一模型提示词要求直接返回 `label_idx`；若模型返回 `reject_reason` 自由文本，本地 `align_label()` 会兜底对齐到 28 类标准标签，无需改模型服务。
 
@@ -465,25 +468,7 @@ curl -N -X POST http://localhost:20087/api/rejectReasonEchoOne \
 
 ---
 
-## 12. 性能优化要点
-
-| 层面 | 改动前 | 改动后 |
-| --- | --- | --- |
-| TPM 限流 | `acquire()` 持锁 `await sleep(wait)`，等待期间 `settle / acquire / penalize` 全被阻塞 | 锁内只算等待时长，**锁外等待**；`settle()` 退还额度后 `Event` 唤醒等待者 |
-| checkpoint | 每批 `mark_done` + `mark_failed` 各一次 `commit()`（默认 FULL 同步） | 开 WAL + `synchronous=NORMAL`，`mark_batch()` 合并为**一次事务** |
-| 阶段一输入 | 数总数 + 主轮 + 每轮补跑回读，完整解析 3~4 遍 | 一遍扫描同时计数 / 缓存 / 产出；补跑取 `stage1_input` 缓存。仅被硬截止截断时补一次轻量计数 |
-| 阶段二内存 | `lines_by_business` 把所有明细行全量驻留 | WA0233 只读一遍，按业务溢出到临时 spool，之后流式分块消费，内存只随在途任务数 |
-| 阶段二并发 | 业务间串行；批内凑满 `max_concurrency` 才 `gather`，最慢一条拖住整批 | 所有业务共用一个有界任务池，`FIRST_COMPLETED` 单条补位，结果按输入顺序返回 |
-| 查询 API | 任何问话都发起一次模型抽日期；`health()` 是 `async def` 却同步查库 | 明确日期本地短路；`health()` 改同步 `def` 由 FastAPI 放线程池 |
-| 配置与结构 | `from_env()` 四十多行 `integer/decimal` 样板；`complete_checked` 165 行；`PROJECT_ROOT` 两处定义；`RR_STAGE2_DEADLINE_SECONDS` 定义后从未使用 | 环境变量声明表驱动；模型客户端拆出 `_post_once` / `_response_content` / `_backoff_delay`；`PROJECT_ROOT` 单一来源；移除死配置 |
-
-同口径离线基准（200 批 checkpoint 写入、0.6 秒 TPM 窗口、20 行输入）：`settle()` 阻塞 **0.550s → 0.000s**，checkpoint 写入 **0.196s → 0.007s**（`COMMIT` 400 → 200 次），输入完整解析 **2 遍 → 1 遍**。
-
----
-
 ## 13. 三条硬性保证与边界
-
-详细审视过程、修复前反例与量化数据见交付的 `整体逻辑审视报告.md`。
 
 | 保证 | 实现 | 边界 |
 | --- | --- | --- |

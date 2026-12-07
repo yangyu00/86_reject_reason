@@ -188,7 +188,7 @@ class BusinessSummarizer:
 
     @staticmethod
     def _iter_spool_lines(path: Path) -> Iterator[str]:
-        """按业务惰性读回明细，编号与旧实现一致（从 1 起）。"""
+        """按业务惰性读回明细，编号从 1 起。"""
         with path.open("r", encoding="utf-8", newline="") as file:
             for index, row in enumerate(csv.reader(file, delimiter="\t"), 1):
                 if len(row) != 2:

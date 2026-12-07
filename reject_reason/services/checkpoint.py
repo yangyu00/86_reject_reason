@@ -158,11 +158,11 @@ class Stage1Checkpoint:
         return len(done) + len(failed)
 
     def mark_done(self, rows: dict[int, tuple]) -> int:
-        """保留单参数接口（离线测试与老调用方）。"""
+        """保留单参数接口（离线测试使用）。"""
         return self.mark_batch(done=rows)
 
     def mark_failed(self, failures: dict[int, str]) -> int:
-        """保留单参数接口（离线测试与老调用方）。"""
+        """保留单参数接口（离线测试使用）。"""
         return self.mark_batch(failed=failures)
 
     def done_row_nos(self) -> set[int]:

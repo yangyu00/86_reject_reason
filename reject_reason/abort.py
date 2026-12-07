@@ -1,6 +1,6 @@
 """调度抢占信号：到点无条件终止上一轮任务。
 
-每日触发点（默认 18:00）到达时，DailyScheduler 会 cancel 上一轮的 asyncio.Task：
+每日触发点（``RR_UPDATE_HOUR`` 指定的小时）到达时，DailyScheduler 会 cancel 上一轮的 asyncio.Task：
 
 - 模型调用走纯 async（aiohttp），能立刻响应取消；
 - SFTP / SQLite 走 ``asyncio.to_thread``，已进入线程池的同步 IO 无法被强制杀掉。
