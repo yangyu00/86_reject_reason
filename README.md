@@ -369,6 +369,7 @@ python -m unittest discover -s tests -v   # 全离线，不连任何外部服务
 - **TPM 额度不足**：等待发生在锁外；期间其它请求仍可结算、退还额度并唤醒等待者，不会把整批并发串行化。
 - **阶段二某段请求慢**：任务池单条完成即补位，慢请求只占一个槽位，不再拖住同批其它请求。
 - **原子性**：取数 `.part`、明细 `.tmp`、回传 `.tmp` + `rename`，下游不会读到半文件。
+- **模型输出格式不符**：`try_parse_model_json()` 按「原文 → 中文标点归一化 → 清理值内多余引号 → 重建缺引号的值」四级容错，可修复「字符串值不加引号 / 值内含未转义双引号 / 值跨行 / 尾随逗号」等常见畸形；阶段一提示词同时收紧 JSON 输出约束。修复后这类返回不再触发 `max_retries` 次模型重试与补跑，`_valid_single()` 校验侧与业务侧解析结果完全一致。彻底无法解析或缺少 `label_idx` / `analytical_process` 时仍按原逻辑重试，WARNING 额外带 `parse_err` 便于定位。
 
 ---
 
@@ -386,13 +387,15 @@ python -m unittest discover -s tests -v
 
 `tests/test_optimizations.py` 覆盖本轮优化：TPM 限流锁外等待与结算唤醒、checkpoint WAL + 合并事务 + 输入行缓存、阶段一输入完整解析一遍且补跑不回读、阶段二有界任务池（并发上限 / 单条补位 / 结果顺序）、查询日期本地短路、配置声明表与 dataclass 默认值一致性。
 
+`tests/test_model_output_format.py` 复现线上 `parsed_keys=[] parsed='{}'` 的畸形返回并回归修复：裸值 + 未转义引号 + 跨行、中文标点、代码块 / `<think>` 前缀、垃圾文本诊断、缺字段仍拒绝，以及 `ModelClient._response_content` 不再因该返回触发重试。
+
 `tests/test_contracts.py` 的 WA0235 样例测试以当前样例为 golden：由首行推导基准宽度，校验分布块结构 / 降序 / 占比求和，并验证读侧 `stats_str2dict` 能从真实样例分布块（含被裁剪行尾的行）还原占比。
 
 `tests/test_guarantees.py` 覆盖三条硬性保证：LLM 全挂 / 阶段一异常 / 硬截止 0 秒 / 阶段二异常四种极端都必出 WA0233 + WA0235、被抢占仍不落盘、回传指标真实性、4 万条缓存分批与补跑批大小有界、过期临时文件与 WAL 残留清理、连续 40 天目录文件数收敛、调度主循环单次异常自愈。
 
 全部测试不连接 SFTP / 外部数据库服务 / 大模型（SQLite 落在临时目录，仍属离线）；需先装 `aiohttp` / `paramiko`，装了 `[web]` 与 `httpx` 后会额外跑 4 个真实路由测试。
 
-成功信号：`python -m unittest discover -s tests -v` 退出码为 0、输出 `OK`，全量 **114 项全绿**。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `summary_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
+成功信号：`python -m unittest discover -s tests -v` 退出码为 0、输出 `OK`，全量 **122 项全绿**。`curl http://localhost:20087/api/health` 返回 HTTP 200、`code=200`，并给出 `db_path` / `summary_rows` / `business_types`（端口由 `RR_SERVER_PORT` 决定，默认 20087）。`--once` 成功时 `output/` 下生成 `WA0233{date_str}.csv` 与每业务一份 `WA0235{YYYYMMDDHHMMSS}.txt`，`PipelineResult.metrics` 中 `detail_uploaded` / `summary_uploaded` 为 `True`。
 
 > 样例口径：`io_samples/WA023520261122042929.txt` 由维护方手动调整，分布块第 12 行的**行尾填充空格被裁剪**，宽 83 而非基准 101。该样例是契约基准，测试以首行推导基准宽度，校验「不超过基准 + 左侧 60 字符标签区 / 分隔 / 行尾百分比结构完整」，并额外验证读侧 `stats_str2dict` 能从真实样例分布块还原占比。写侧 `BusinessSummarizer._distribution` 仍输出恒 101 字符行，两者兼容；请勿把样例改回去。
 

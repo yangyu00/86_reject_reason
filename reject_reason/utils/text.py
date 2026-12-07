@@ -13,6 +13,8 @@ _THINK_RE = re.compile(r"<think>[\s\S]*?</think>")
 _JSON_BLOCK_RE = re.compile(r"```json\s*([\s\S]*?)\s*```", re.DOTALL)
 _FIRST_OBJECT_RE = re.compile(r"\{.*?\}", re.DOTALL)
 _INNER_QUOTE_RE = re.compile(r':\s*"(.*)"\s*(?=,|\n)')
+# 顶层键（ASCII 标识符）：用于兜底重建「值没加引号 / 值内含未转义引号」的畸形对象。
+_KV_KEY_RE = re.compile(r'("(?:[A-Za-z_][A-Za-z0-9_]*)")\s*:\s*')
 
 # 数字（含中文数字与常见口播变体）
 _NUMBER_CHARS = "零〇Oo一壹幺二贰两三叁四肆五伍六陆七柒八捌九玖0-9"
@@ -36,11 +38,16 @@ def _strip_inner_quotes(payload: str) -> str:
     )
 
 
-def _try_loads(payload: str) -> Any | None:
+def _try_loads_ex(payload: str) -> tuple[Any | None, str | None]:
+    """json.loads 的带诊断版本：返回值 + 错误文本。"""
     try:
-        return json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
-        return None
+        return json.loads(payload), None
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _try_loads(payload: str) -> Any | None:
+    return _try_loads_ex(payload)[0]
 
 
 def _payload_candidates(text: str) -> Iterator[str]:
@@ -58,24 +65,74 @@ def _payload_candidates(text: str) -> Iterator[str]:
     yield text
 
 
+def _repair_bare_values(payload: str) -> dict[str, Any] | None:
+    """兜底修复：字符串值缺外层引号 / 值内含未转义双引号 / 值跨行。
+
+    仅在常规解析全部失败后调用。按顶层键切分值段：合法标量或结构原样保留；
+    其余整段按字符串重新用 json.dumps 包裹，由 dumps 负责转义内部引号与换行，
+    因此 ``客户说"不需要"`` 与跨行文本都能还原成合法 JSON 字符串。
+    嵌套对象不进入此分支，避免按顶层键切错层级。
+    """
+    start, end = payload.find("{"), payload.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    inner = payload[start + 1 : end]
+    if "{" in inner:
+        return None
+    keys = list(_KV_KEY_RE.finditer(inner))
+    if not keys:
+        return None
+    rebuilt: list[str] = []
+    for i, match in enumerate(keys):
+        value_end = keys[i + 1].start() if i + 1 < len(keys) else len(inner)
+        raw = inner[match.end() : value_end].strip().rstrip(",，").rstrip()
+        if not raw:
+            value_json = '""'
+        else:
+            parsed_value, err = _try_loads_ex(raw)
+            if err is None:
+                value_json = json.dumps(parsed_value, ensure_ascii=False)
+            else:
+                text = raw
+                # 已有一对包裹引号但内部引号未转义时，剥掉外层再交给 dumps
+                if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
+                    text = text[1:-1]
+                value_json = json.dumps(text, ensure_ascii=False)
+        rebuilt.append(f"{match.group(1)}: {value_json}")
+    obj, err = _try_loads_ex("{" + ", ".join(rebuilt) + "}")
+    return obj if err is None and isinstance(obj, dict) else None
+
+
+def try_parse_model_json(text: str | None) -> tuple[dict[str, Any], str | None]:
+    """容错解析模型输出，返回 (dict, 最后一次解析错误)。
+
+    依次尝试：原文 → 中文标点归一化 → 清理值内多余引号 → 重建缺引号的值。
+    彻底失败返回 ({}, 错误文本)，错误文本供日志直接定位格式问题。
+    """
+    if not text:
+        return {}, "空内容"
+    cleaned = strip_think(str(text))
+    last_error: str | None = None
+    for candidate in _payload_candidates(cleaned):
+        normalized = _normalize_quotes(candidate)
+        for payload in (candidate, normalized, _strip_inner_quotes(normalized)):
+            parsed, err = _try_loads_ex(payload)
+            if err is None and isinstance(parsed, dict):
+                return parsed, None
+            if err:
+                last_error = err
+        repaired = _repair_bare_values(normalized)
+        if repaired is not None:
+            return repaired, None
+    return {}, last_error or "未找到可解析的 JSON 对象"
+
+
 def parse_model_json(text: str | None) -> dict[str, Any]:
     """把模型返回容错解析为 dict；彻底失败返回 {}，由调用方取默认值。
 
-    依次尝试：原文 → 中文标点归一化 → 再清理字符串值内的多余引号。
+    与 try_parse_model_json 共用同一套容错链路，保证校验侧与业务侧解析结果一致。
     """
-    if not text:
-        return {}
-    cleaned = strip_think(str(text))
-    for candidate in _payload_candidates(cleaned):
-        for payload in (
-            candidate,
-            _normalize_quotes(candidate),
-            _strip_inner_quotes(_normalize_quotes(candidate)),
-        ):
-            parsed = _try_loads(payload)
-            if isinstance(parsed, dict):
-                return parsed
-    return {}
+    return try_parse_model_json(text)[0]
 
 
 def mask_phone_numbers(text: str | None) -> str:

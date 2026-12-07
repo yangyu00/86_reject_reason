@@ -24,7 +24,7 @@ import aiohttp
 
 from ..prompts import Prompt
 from ..settings import ModelSettings
-from ..utils.text import mask_phone_numbers, parse_model_json
+from ..utils.text import mask_phone_numbers, try_parse_model_json
 from .rate_limiter import TPMLimiter, estimate_tokens
 
 logger = logging.getLogger(__name__)
@@ -160,12 +160,13 @@ class ModelClient:
             logger.warning("[%s] 模型返回空内容: raw=%s", prompt_name, _excerpt(content))
             raise RetryableModelError("模型返回空内容")
         if validate is not None and not validate(content):
-            parsed = parse_model_json(content)
+            parsed, parse_err = try_parse_model_json(content)
             logger.warning(
-                "[%s] 模型返回内容不符合格式约定: parsed_keys=%s parsed=%s raw=%s",
+                "[%s] 模型返回内容不符合格式约定: parsed_keys=%s parsed=%s "
+                "parse_err=%s raw=%s",
                 prompt_name,
                 sorted(parsed.keys()) if parsed else [],
-                _excerpt(parsed), _excerpt(content),
+                _excerpt(parsed), parse_err, _excerpt(content),
             )
             raise RetryableModelError("模型返回内容不符合格式约定")
         return content
